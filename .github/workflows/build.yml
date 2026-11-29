@@ -54,6 +54,9 @@ on:
       host_run_id:
         description: For Android kits, the run that built mingw1310_64; for ios, the run that built macos. Empty means this run.
         default: ""
+      base_release:
+        description: Patch mode. Start from the kits of this release and rebuild only Qt Multimedia (and FFmpeg). Empty means a full build.
+        default: ""
 
 permissions:
   contents: write
@@ -80,6 +83,7 @@ jobs:
           HOST_RUN_ID: ${{ inputs.host_run_id }}
           QT_VERSION: ${{ inputs.qt_version }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          BASE_RELEASE: ${{ inputs.base_release }}
           GH_TOKEN: ${{ github.token }}
           DOCS: ${{ inputs.docs }}
           SKIP: ${{ inputs.skip_modules }}
@@ -117,6 +121,18 @@ jobs:
             if ! [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] \
                || ! git check-ref-format "refs/tags/$RELEASE_TAG"; then
               echo "::error::release_tag must be a valid tag name that starts with a letter or digit and contains only letters, digits, '.', '_', '+', and '-'."
+              exit 1
+            fi
+          fi
+          # Patch mode reads the kits of base_release. Publishing to the same
+          # release would replace them.
+          if [ -n "$BASE_RELEASE" ]; then
+            if ! [[ "$BASE_RELEASE" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+              echo "::error::base_release must be a tag name that starts with a letter or digit and contains only letters, digits, '.', '_', '+', and '-'."
+              exit 1
+            fi
+            if [ "$BASE_RELEASE" = "$RELEASE_TAG" ]; then
+              echo "::error::release_tag must differ from base_release. A patch run must not replace the base kits."
               exit 1
             fi
           fi
@@ -188,6 +204,7 @@ jobs:
           for kit in "${selected[@]}"; do
             args=(--qt-version "$QT_VERSION" --kit "$kit" --docs "$DOCS" --skip "$SKIP"
                   --stage-minutes "$STAGE_MINUTES" --check-only)
+            if [ -n "$BASE_RELEASE" ]; then args+=(--base-release "$BASE_RELEASE"); fi
             # The same arguments as prepare of kit.yml. Only these kits get
             # the webengine input and a QtWebEngine runner variable. The
             # arm64 kits get the webengine input only with their runner.
@@ -227,6 +244,7 @@ jobs:
       webengine_minutes: ${{ fromJSON(vars.QTCI_WEBENGINE_MINUTES || '1380') }}
       skip_modules: ${{ inputs.skip_modules }}
       release_tag: ${{ inputs.release_tag }}
+      base_release: ${{ inputs.base_release }}
 
   mingw1310_64:
     needs: check-inputs
@@ -243,6 +261,7 @@ jobs:
       docs: ${{ inputs.docs }}
       skip_modules: ${{ inputs.skip_modules }}
       release_tag: ${{ inputs.release_tag }}
+      base_release: ${{ inputs.base_release }}
 
   # The Android kits use the MinGW kit as the host Qt, like the
   # *-on-mingw-1310.bat scripts. They wait for mingw1310_64 in this run,
@@ -266,6 +285,7 @@ jobs:
       docs: ${{ inputs.docs }}
       skip_modules: ${{ inputs.skip_modules }}
       release_tag: ${{ inputs.release_tag }}
+      base_release: ${{ inputs.base_release }}
       host_run_id: ${{ inputs.host_run_id }}
 
   android_x86_64:
@@ -287,6 +307,7 @@ jobs:
       docs: ${{ inputs.docs }}
       skip_modules: ${{ inputs.skip_modules }}
       release_tag: ${{ inputs.release_tag }}
+      base_release: ${{ inputs.base_release }}
       host_run_id: ${{ inputs.host_run_id }}
 
   gcc_64:
@@ -307,6 +328,7 @@ jobs:
       webengine_minutes: ${{ fromJSON(vars.QTCI_WEBENGINE_MINUTES || '1380') }}
       skip_modules: ${{ inputs.skip_modules }}
       release_tag: ${{ inputs.release_tag }}
+      base_release: ${{ inputs.base_release }}
 
   # Linux arm64 for Debian 12. The jobs of kit.yml run in the debian:bookworm
   # container of the kit (versions/<qt_version>.json), so that the kit needs
@@ -332,6 +354,7 @@ jobs:
       webengine_minutes: ${{ fromJSON(vars.QTCI_WEBENGINE_MINUTES || '1380') }}
       skip_modules: ${{ inputs.skip_modules }}
       release_tag: ${{ inputs.release_tag }}
+      base_release: ${{ inputs.base_release }}
 
   # Linux arm64 for Ubuntu 24.04: the gcc_arm64 configuration, built directly
   # on the arm64 runner, without a container, so that the kit links the
@@ -355,6 +378,7 @@ jobs:
       webengine_minutes: ${{ fromJSON(vars.QTCI_WEBENGINE_MINUTES || '1380') }}
       skip_modules: ${{ inputs.skip_modules }}
       release_tag: ${{ inputs.release_tag }}
+      base_release: ${{ inputs.base_release }}
 
   macos:
     needs: check-inputs
@@ -374,6 +398,7 @@ jobs:
       webengine_minutes: ${{ fromJSON(vars.QTCI_WEBENGINE_MINUTES || '1380') }}
       skip_modules: ${{ inputs.skip_modules }}
       release_tag: ${{ inputs.release_tag }}
+      base_release: ${{ inputs.base_release }}
 
   # The iOS kit uses the macos kit as the host Qt. It waits for macos in this
   # run, or uses the one from host_run_id.
@@ -396,4 +421,5 @@ jobs:
       docs: ${{ inputs.docs }}
       skip_modules: ${{ inputs.skip_modules }}
       release_tag: ${{ inputs.release_tag }}
+      base_release: ${{ inputs.base_release }}
       host_run_id: ${{ inputs.host_run_id }}

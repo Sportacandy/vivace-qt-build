@@ -73,6 +73,12 @@ on:
         description: Run that has the host Qt artifact (Android and iOS kits). Empty means this run.
         type: string
         default: ""
+      base_release:
+        description: >-
+          Patch mode: start from the kit archive of this release and rebuild only
+          Qt Multimedia. Empty means a full build.
+        type: string
+        default: ""
 
 # Read-only by default (actions: read lists and downloads artifacts of other
 # runs). Only publish writes: it creates the release and deletes artifacts.
@@ -144,11 +150,14 @@ jobs:
           WEBENGINE_RUNNER: ${{ inputs.webengine_runner }}
           SKIP: ${{ inputs.skip_modules }}
           STAGE_MINUTES: ${{ inputs.stage_minutes }}
+          BASE_RELEASE: ${{ inputs.base_release }}
         run: |
           args=(--qt-version "$QT_VERSION" --kit "$KIT" --docs "$DOCS" --skip "$SKIP" --state "$RUNNER_TEMP/state"
                 --stage-minutes "$STAGE_MINUTES")
           if [ "$WEBENGINE" = "true" ]; then args+=(--webengine); fi
           if [ -n "${WEBENGINE_RUNNER//[[:space:]]/}" ]; then args+=(--offload-webengine); fi
+          # Patch mode: plan reads the base kit and ignores docs, webengine, and skip.
+          if [ -n "$BASE_RELEASE" ]; then args+=(--base-release "$BASE_RELEASE"); fi
           python tools/qtci.py plan "${args[@]}"
 
       # The ffmpeg job runs on the runner of the kit, so that FFmpeg is built
@@ -1396,6 +1405,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.release_tag }}
           QT_VERSION: ${{ inputs.qt_version }}
+          BASE_RELEASE: ${{ inputs.base_release }}
         run: |
           # A tag that starts with "-" would be read as a gh option.
           if ! [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
@@ -1404,6 +1414,9 @@ jobs:
           fi
           if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
             notes="OSS Qt $QT_VERSION built with the patches in patches/$QT_VERSION/. Build: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            if [ -n "$BASE_RELEASE" ]; then
+              notes="$notes"$'\n\n'"Patch build: the kits of $BASE_RELEASE with Qt Multimedia and FFmpeg rebuilt. Each BUILDINFO file lists the base kit and the patches of each module."
+            fi
             # --target tags the commit that this run built, not the newest
             # commit of the default branch.
             gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" \

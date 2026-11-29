@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from time import monotonic, sleep
@@ -921,11 +922,287 @@ def resolve_git_head(repo: str, branch: str) -> str:
     return data["sha"]
 
 
+# --------------------------------------------------------------------------
+# Patch mode: rebuild Qt Multimedia on top of a released kit
+# --------------------------------------------------------------------------
+
+# In patch mode (plan --base-release), a run does not build a kit from
+# scratch. It starts from the kit archive of an earlier release, rebuilds
+# only the modules in PATCH_MODULES, and packages the result. This saves the
+# build of the other modules, for example QtWebEngine, when only a patch of
+# the FFmpeg backend changes. The patch changes may touch only the files that
+# match PATCH_SAFE_PATHS: the other modules of the kit use the libraries of
+# Qt Multimedia, so a change of its public headers or libraries needs a full
+# build. Safe are the plugins, the tests, and the CMake functions that the
+# module installs for apps (Qt6<Name>Macros.cmake): no module of the kit used
+# them when it was built. configure.cmake is not safe: it sets features,
+# which can change the libraries.
+PATCH_MODULES = ("qtmultimedia",)
+PATCH_SAFE_PATHS = ("src/plugins/*", "tests/*", "src/*/Qt6*Macros.cmake")
+
+
+def github_repository(args) -> str:
+    repo = getattr(args, "base_repo", "") or os.environ.get("GITHUB_REPOSITORY", "")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        die("patch mode needs the repository of the base release: set --base-repo "
+            "or GITHUB_REPOSITORY")
+    return repo
+
+
+def url_exists(url: str) -> bool:
+    """Return True if a HEAD request of url succeeds, False on HTTP 404."""
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "vivace-qt-build"})
+    for attempt in range(1, 4):
+        try:
+            with urllib.request.urlopen(req, timeout=120):
+                return True
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return False
+            if attempt == 3:
+                raise
+        except OSError:
+            if attempt == 3:
+                raise
+        time.sleep(attempt * 10)
+    raise AssertionError("unreachable")
+
+
+def parse_buildinfo(text: str) -> dict:
+    """Read the modules, patches, commit, run, and dependencies of a BUILDINFO-vivace.txt."""
+    info: dict = {"modules": {}, "patches": {}, "commit": "", "run": "", "deps": None}
+    section = ""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("vivace-qt-build commit: "):
+            info["commit"] = line.split(": ", 1)[1].strip()
+        elif line.startswith("Base kit vivace-qt-build commit: "):
+            # A patched kit: its base kit, which has the kept patches.
+            info["base_commit"] = line.split(": ", 1)[1].strip()
+        elif line.startswith("Workflow run: "):
+            info["run"] = line.split(": ", 1)[1].strip()
+        elif line.startswith("Modules (repository and git commit):"):
+            section = "modules"
+        elif line.startswith("Patches (SHA-256)"):
+            section = "patches"
+        elif line.startswith("Dependencies:"):
+            info["deps"] = json.loads("\n".join(lines[i + 1:]))
+            break
+        elif not line.strip():
+            section = ""
+        elif section == "modules":
+            name, url, sha = line.split()
+            info["modules"][name] = {"url": url, "sha": sha}
+        elif section == "patches":
+            path, digest = line.split()
+            info["patches"][path] = digest
+    if not info["modules"] or info["deps"] is None or not re.fullmatch(r"[0-9a-f]{40}",
+                                                                        info["commit"]):
+        die("the BUILDINFO file of the base kit has no module list, commit, or "
+            "dependencies")
+    return info
+
+
+def patch_sections(text: str) -> dict[str, str]:
+    """Split a patch into its per-file sections: {path: section text}."""
+    sections: dict[str, str] = {}
+    current = None
+    for line in text.splitlines(keepends=True):
+        m = re.match(r"diff --git a/(\S+) b/(\S+)", line)
+        if m:
+            current = m.group(2)
+            sections[current] = ""
+        if current is not None:
+            sections[current] += line
+    return sections
+
+
+def base_patch(cfg: dict, repo: str, base: dict, path: str) -> str:
+    """Return a patch of the base kit, from the vivace-qt-build commit that built it.
+
+    If the base kit is itself a patched kit, a kept patch can be the one of
+    its own base kit; that commit is tried next.
+    """
+    for commit in filter(None, (base["commit"], base.get("base_commit"))):
+        url = (f"https://raw.githubusercontent.com/{repo}/{commit}/patches/"
+               f"{cfg['qt_version']}/{path}")
+        try:
+            data = http_get(url)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            raise
+        if hashlib.sha256(data).hexdigest() == base["patches"][path]:
+            return data.decode("utf-8")
+    die(f"no commit of the base kit has {path} with the SHA-256 that the base kit "
+        "lists. Build the kit from scratch")
+
+
+def compare_patches(cfg: dict, repo: str, base: dict) -> tuple[list[str], dict[str, str]]:
+    """Compare the patches with the base kit.
+
+    Return the modules to rebuild (the modules of PATCH_MODULES whose patches
+    changed), and the base kit patches of the other modules, {path: text}.
+    The other modules are not rebuilt, so they keep the patches that built
+    them, also when their patches changed since. Stops if a changed file
+    section of a rebuilt module is outside PATCH_SAFE_PATHS.
+    """
+    patch_root = ROOT / "patches" / cfg["qt_version"]
+    current = {p.relative_to(patch_root).as_posix(): file_digest(p, "sha256")
+               for p in sorted(patch_root.rglob("*.patch"))} if patch_root.is_dir() else {}
+    changed = sorted(p for p in set(current) | set(base["patches"])
+                     if current.get(p) != base["patches"].get(p))
+    modules = sorted({p.split("/")[0] for p in changed} & set(PATCH_MODULES))
+    kept = {p: base_patch(cfg, repo, base, p) for p in sorted(base["patches"])
+            if p.split("/")[0] not in modules}
+    for m in sorted({p.split("/")[0] for p in changed} - set(modules)):
+        log(f"::notice::The patches of {m} changed since the base kit. Patch mode does not "
+            f"rebuild {m}; the kit keeps the {m} of the base kit and its patches")
+    for path in changed:
+        if path.split("/")[0] not in modules:
+            continue
+        new = (patch_root / path).read_text(encoding="utf-8") if path in current else ""
+        old = base_patch(cfg, repo, base, path) if path in base["patches"] else ""
+        old_s, new_s = patch_sections(old), patch_sections(new)
+        files = sorted(f for f in set(old_s) | set(new_s) if old_s.get(f) != new_s.get(f))
+        unsafe = [f for f in files
+                  if not any(fnmatch.fnmatchcase(f, p) for p in PATCH_SAFE_PATHS)]
+        if unsafe:
+            die(f"{path} changes {', '.join(unsafe)} compared with the base kit. Patch mode "
+                f"allows changes only in {', '.join(PATCH_SAFE_PATHS)}, because other "
+                "modules use the libraries of the module; build the kit from scratch")
+        log(f"{path}: changed files since the base kit: {', '.join(files) or 'none'}")
+    return modules, kept
+
+
+def release_files(url: str, name: str) -> list[str]:
+    """Return the asset names of an archive: the archive itself, or its parts."""
+    if url_exists(f"{url}/{name}"):
+        return [name]
+    parts = []
+    while url_exists(f"{url}/{name}.{len(parts) + 1:03d}"):
+        parts.append(f"{name}.{len(parts) + 1:03d}")
+    if not parts:
+        die(f"{url} has no {name} and no parts of it")
+    return parts
+
+
+def plan_base(cfg: dict, kit_name: str, kit: dict, args) -> dict:
+    """Read the base kit of patch mode and check that patch mode can use it."""
+    repo = github_repository(args)
+    tag = args.base_release
+    url = f"https://github.com/{repo}/releases/download/{tag}"
+    name = kit["package"].format(qt_version=cfg["qt_version"])
+    stem = re.sub(r"\.(zip|tar\.xz)$", "", name)
+    if not url_exists(f"{url}/{stem}-BUILDINFO.txt"):
+        die(f"the release {tag} of {repo} has no {kit_name} kit ({stem}-BUILDINFO.txt)")
+    buildinfo = http_get(f"{url}/{stem}-BUILDINFO.txt").decode("utf-8")
+    info = parse_buildinfo(buildinfo)
+    if not buildinfo.startswith(f"Qt {cfg['qt_version']} ({kit_name})"):
+        die(f"{stem}-BUILDINFO.txt of {tag} is not for Qt {cfg['qt_version']} ({kit_name})")
+    # The other modules stay as built. Their commits and the kit configuration
+    # must be the same as now, or the BUILDINFO of the result would be wrong.
+    for module, entry in info["modules"].items():
+        now = cfg["modules"].get(module) or cfg.get("extra_modules", {}).get(module)
+        if not now or now["sha"] != entry["sha"]:
+            die(f"{module} of the base kit is commit {entry['sha']}, but "
+                f"versions/{cfg['qt_version']}.json has {now and now['sha']}. Build the "
+                "kit from scratch")
+    for module in PATCH_MODULES:
+        if module not in info["modules"]:
+            die(f"the base kit has no {module}")
+    old_cfg = json.loads(http_get(
+        f"https://raw.githubusercontent.com/{repo}/{info['commit']}/versions/"
+        f"{cfg['qt_version']}.json"))
+    if old_cfg["kits"].get(kit_name) != kit:
+        die(f"the configuration of {kit_name} in versions/{cfg['qt_version']}.json changed "
+            f"since the base kit (commit {info['commit']}). Build the kit from scratch")
+    modules, kept = compare_patches(cfg, repo, info)
+    if not modules:
+        die(f"no patch changed since the base kit of {tag}; there is nothing to rebuild")
+    sha_text = http_get(f"{url}/{name}.sha256").decode("ascii").split()
+    if len(sha_text) < 2 or sha_text[1].lstrip("*") != name \
+            or not re.fullmatch(r"[0-9a-f]{64}", sha_text[0]):
+        die(f"{name}.sha256 of {tag} is not a checksum of {name}")
+    return {
+        "repo": repo,
+        "release": tag,
+        "url": url,
+        "archive": name,
+        "files": release_files(url, name),
+        "sha256": sha_text[0],
+        "commit": info["commit"],
+        "run": info["run"],
+        "modules": info["modules"],
+        "deps": info["deps"],
+        "rebuild": modules,
+        # The patches of the modules that are not rebuilt, from the base kit.
+        "kept_patches": kept,
+    }
+
+
+def seed_prefix(base: dict, cfg: dict, prefix: Path) -> None:
+    """Fill the empty prefix with the base kit archive."""
+    downloads = Path(os.environ.get("RUNNER_TEMP") or work_dir()) / "qtci-base"
+    rmtree(downloads)
+    downloads.mkdir(parents=True)
+    archive = downloads / base["archive"]
+    start = time.time()
+    for name in base["files"]:
+        log(f"Downloading {base['url']}/{name}")
+        download(f"{base['url']}/{name}", downloads / name)
+    if base["files"] != [base["archive"]]:
+        with open(archive, "wb") as out:
+            for name in base["files"]:
+                with open(downloads / name, "rb") as part:
+                    shutil.copyfileobj(part, out, 1 << 20)
+                (downloads / name).unlink()
+    if file_digest(archive, "sha256") != base["sha256"]:
+        die(f"{base['archive']} of {base['release']} does not have its SHA-256 "
+            f"{base['sha256']}")
+    # Extract next to the prefix (the same drive), then move the files in.
+    unpacked = prefix.with_name(prefix.name + ".base")
+    extract_archive(archive, unpacked, strip_top=False)
+    rmtree(downloads)
+    top = unpacked / cfg["qt_version"] / prefix.name
+    if not top.is_dir():
+        die(f"{base['archive']} has no {cfg['qt_version']}/{prefix.name} directory")
+    for child in top.iterdir():
+        if child.name != PREFIX_MARKER:
+            shutil.move(str(child), str(prefix / child.name))
+    rmtree(unpacked)
+    log(f"Filled {prefix} from {base['archive']} of {base['release']} "
+        f"({time.time() - start:.0f} s)")
+
+
+def prefix_mtimes(prefix: Path) -> dict[str, int]:
+    """Return the modification time of each file and link in the prefix."""
+    times = {}
+    for root, _dirs, files in os.walk(prefix):
+        for name in files:
+            path = os.path.join(root, name)
+            try:
+                times[os.path.relpath(path, prefix)] = os.lstat(path).st_mtime_ns
+            except OSError:
+                pass
+    return times
+
+
 def cmd_plan(args) -> None:
     if not args.check_only and not args.state:
         die("--state is required")
     cfg = load_version(args.qt_version)
     kit = cfg["kits"].get(args.kit) or die(f"unknown kit {args.kit}")
+    if args.base_release:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", args.base_release):
+            die("--base-release must be a tag name of letters, digits, '.', '_', '+', and '-'")
+        if args.check_only:
+            # The prepare job reads the base kit; this check has no network.
+            log(f"Kit {args.kit}: patch mode on {args.base_release}; the prepare job "
+                "compares the patches with the base kit")
+            return
+        # A patch run builds no docs and no QtWebEngine: the base kit has them.
+        args.docs, args.webengine, args.offload_webengine, args.skip = "off", False, False, ""
     skip = [m.strip() for m in args.skip.split(",") if m.strip()]
     webengine = args.webengine and "qtwebengine" not in kit.get("skip", [])
     if args.webengine and not webengine:
@@ -1001,6 +1278,30 @@ def cmd_plan(args) -> None:
     if kit.get("vulkan_headers"):
         deps["vulkan_headers"] = tools["vulkan_headers"]
 
+    base = None
+    if args.base_release:
+        base = plan_base(cfg, args.kit, kit, args)
+        items = [{"kind": "build", "module": m, "pool": MAIN_POOL}
+                 for m in order if m in base["rebuild"]]
+        # The log and the summary below list the modules that this run builds.
+        order = [m for m in order if m in base["rebuild"]]
+        # The rebuilt modules must use the toolchain of the base kit. The
+        # Android OpenSSL is the commit of the base kit, not the newest one.
+        old = base["deps"]
+        for key in ("ndk", "mingw", "libclang", "vulkan_headers", "host_kit"):
+            if old.get(key) != deps.get(key):
+                die(f"the {key} dependency changed since the base kit "
+                    f"({old.get(key)} -> {deps.get(key)}). Build the kit from scratch")
+        if "android_openssl" in deps:
+            deps["android_openssl"] = old["android_openssl"]
+        # The new FFmpeg: the install of Qt Multimedia copies its libraries
+        # into the kit, over the FFmpeg of the base kit.
+        if deps["ffmpeg"] != old.get("ffmpeg"):
+            log("FFmpeg: the recipe differs from the base kit; the kit gets the FFmpeg "
+                "of this run")
+        log(f"Patch mode: rebuilding {' '.join(base['rebuild'])} on {base['archive']} of "
+            f"{base['release']} (vivace-qt-build commit {base['commit']})")
+
     state = {
         "qt_version": cfg["qt_version"],
         "kit": args.kit,
@@ -1013,6 +1314,8 @@ def cmd_plan(args) -> None:
         "deps": deps,
         "planned_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    if base:
+        state["base"] = base
     out = Path(args.state)
     out.mkdir(parents=True, exist_ok=True)
     save_state(out, state)
@@ -2637,6 +2940,8 @@ def cmd_stage(args) -> None:
             die(f"{state_dir} lists {len(state['done'])} finished items but has no saved "
                 "prefix. The state artifact is incomplete; start a new run.")
         log("No saved prefix: this is the first stage")
+        if state.get("base"):
+            seed_prefix(state["base"], cfg, prefix)
     env = kit_environment(cfg, kit)
     RESUME_CONTEXT = {"kit": state["kit"], "deps": state["deps"],
                       "toolchain": toolchain_id(kit, env), "host_qt": host_qt_id()}
@@ -2709,6 +3014,9 @@ def cmd_stage(args) -> None:
         group(f"{iid} (estimate {estimate / 60:.0f} min)")
         start = time.time()
         before = prefix_paths(prefix)
+        # In patch mode, the install replaces files of the base kit. The
+        # install check counts a replaced file as added.
+        before_times = prefix_mtimes(prefix) if state.get("base") else None
         update_resume_context()
         COMMAND_DEADLINE = deadline
         try:
@@ -2720,7 +3028,12 @@ def cmd_stage(args) -> None:
                 # so only the install runs again.
                 qt_skipped = run_build_item(cfg, kit, item["module"], env,
                                             keep_work=pool != MAIN_POOL, before=before)
-                check_installed(cfg, kit, item["module"], prefix, before, state["done"],
+                check_before = before
+                if before_times is not None:
+                    after_times = prefix_mtimes(prefix)
+                    replaced = {p for p, t in before_times.items() if after_times.get(p) != t}
+                    check_before = before - replaced
+                check_installed(cfg, kit, item["module"], prefix, check_before, state["done"],
                                 qt_skipped=qt_skipped)
                 if qt_skipped:
                     state.setdefault("qt_skipped", []).append(item["module"])
@@ -2888,11 +3201,29 @@ def write_buildinfo(cfg: dict, state: dict, prefix: Path) -> None:
     sha = os.environ.get("GITHUB_SHA")
     if sha:
         lines.append(f"vivace-qt-build commit: {sha}")
+    base = state.get("base")
+    if base:
+        # Patch mode. A later patch run can use this kit as its base; each
+        # BUILDINFO then names the kit it started from.
+        lines += [f"Based on: {base['archive']} of release {base['release']} "
+                  f"({base['url']}/{base['archive']})",
+                  f"Base kit vivace-qt-build commit: {base['commit']}",
+                  f"Base kit workflow run: {base['run']}",
+                  f"Rebuilt in this run: {' '.join(base['rebuild'])}"]
     lines += ["", "Source code: each module is the git repository below at the commit",
               "below, with the patches in vivace-patches/ applied. vivace-build/ has the",
-              "scripts and the configuration that built the kit.",
-              "", "Modules (repository and git commit):"]
-    for item in state["items"]:
+              "scripts and the configuration that built the kit."]
+    if base:
+        lines += ["This run rebuilt the modules in 'Rebuilt in this run' on top of the base",
+                  "kit, with the FFmpeg below, and replaced the FFmpeg libraries of the base",
+                  "kit. The base kit built the other modules with the commits and the",
+                  "patches below and the same configuration; its BUILDINFO is in that",
+                  "release."]
+    lines += ["", "Modules (repository and git commit):"]
+    if base:
+        for m, entry in base["modules"].items():
+            lines.append(f"  {m} {entry['url']} {entry['sha']}")
+    for item in state["items"] if not base else []:
         if item["kind"] == "build":
             m = item["module"]
             info = cfg["modules"].get(m) or cfg["extra_modules"][m]
@@ -2900,16 +3231,25 @@ def write_buildinfo(cfg: dict, state: dict, prefix: Path) -> None:
             lines.append(f"  {m} {url} {info['sha']}")
     lines += ["", "Patches (SHA-256), also in vivace-patches/:"]
     patch_root = ROOT / "patches" / cfg["qt_version"]
-    for patch in sorted(patch_root.rglob("*.patch")):
-        lines.append(f"  {patch.relative_to(patch_root).as_posix()} "
-                     f"{file_digest(patch, 'sha256')}")
+    # {relative path: content}. In patch mode, the rebuilt modules have the
+    # patches of this commit, and the other modules the patches of the base kit.
+    patches = {p.relative_to(patch_root).as_posix(): p.read_bytes()
+               for p in sorted(patch_root.rglob("*.patch"))} if patch_root.is_dir() else {}
+    if base:
+        patches = {p: data for p, data in patches.items()
+                   if p.split("/")[0] in base["rebuild"]}
+        patches.update({p: text.encode("utf-8") for p, text in base["kept_patches"].items()})
+    for rel in sorted(patches):
+        lines.append(f"  {rel} {hashlib.sha256(patches[rel]).hexdigest()}")
     lines += ["", "Dependencies:", json.dumps(state["deps"], indent=2)]
     (prefix / "BUILDINFO-vivace.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     dest = prefix / "vivace-patches"
     rmtree(dest)
-    if patch_root.is_dir():  # a Qt version can have no patches
-        shutil.copytree(patch_root, dest)
+    if patches:  # a Qt version can have no patches
+        for rel, data in patches.items():
+            (dest / rel).parent.mkdir(parents=True, exist_ok=True)
+            (dest / rel).write_bytes(data)
         # The patches' own license (patches/LICENSE + patches/LICENSES/)
         # sits above the per-version directory, so copy it in as well.
         shutil.copy2(ROOT / "patches" / "LICENSE", dest / "LICENSE")
@@ -3194,6 +3534,11 @@ def main() -> None:
     p.add_argument("--ffmpeg-license", choices=sorted(FFMPEG_LICENSES), default="lgpl",
                    help="the FFmpeg of the plan; gpl is only for the Build FFmpeg workflow, "
                         "and setup-deps (the stage jobs) refuses it")
+    p.add_argument("--base-release", default="",
+                   help="patch mode: start from the kit archive of this release and rebuild "
+                        "only the modules whose patches changed (Qt Multimedia)")
+    p.add_argument("--base-repo", default="",
+                   help="repository of the base release (default: GITHUB_REPOSITORY)")
     p.set_defaults(func=cmd_plan)
 
     p = sub.add_parser("setup-deps")

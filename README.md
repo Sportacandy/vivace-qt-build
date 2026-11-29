@@ -663,6 +663,7 @@ Compare the result with the `.sha256` file before you use it.
 | `skip_modules` | empty | Comma-separated modules to leave out, for example `qtcoap,qtgrpc`. |
 | `release_tag` | empty | Upload the archives to this release. Empty means artifacts only. It must be a valid tag name that starts with a letter or digit and has only letters, digits, `.`, `_`, `+`, and `-`. |
 | `host_run_id` | empty | For the cross kits only: the ID of an earlier run that built the host kit. The host kit is `mingw1310_64` for the Android kits and `macos` for `ios`. Empty means this run. |
+| `base_release` | empty | Patch mode: start from the kits of this release and rebuild only Qt Multimedia. Read [Patch a kit](#patch-a-kit). Empty means a full build. |
 
 To build only the Android kits, use the MinGW kit of an earlier run. Set
 `kits` to `android_arm64_v8a,android_x86_64` and `host_run_id` to the ID of
@@ -679,12 +680,64 @@ from that one run.
 The first job, `check-inputs`, checks the inputs before any kit starts:
 
 - the kit names, the Qt version format, and the release tag format;
+- for `base_release`: its tag format, and that `release_tag` is a different
+  tag;
 - for `host_run_id`: the workflow, the event, and the repository of that run,
   and its `host-qt-<qt_version>-<host kit>` artifact for each selected
   cross kit;
 - the plan of each selected kit with the runner variables. So an item that
   cannot fit in a stage job, for example QtWebEngine without a QtWebEngine
   runner, stops the run at once.
+
+### Patch a kit
+
+A full build takes days for the kits with QtWebEngine. When only a Qt
+Multimedia patch changes, use patch mode instead. A patch run starts from
+the kit archives of an earlier release, rebuilds Qt Multimedia, and makes
+new archives. The other modules of the kit, for example QtWebEngine, stay
+as the base kit has them.
+
+1. Open **Actions** > **Build Qt** > **Run workflow**.
+2. In **kits**, type the kits to patch, for example
+   `msvc2022_64,mingw1310_64,android_arm64_v8a,android_x86_64,gcc_64,gcc_arm64,gcc_arm64_ubuntu,macos`.
+   Each kit must be in the base release.
+3. In **base_release**, type the release of the base kits, for example
+   `qt-6.12.0-vivace-1`.
+4. In **release_tag**, type a new tag, for example `qt-6.12.0-vivace-2`.
+   The `check-inputs` job refuses the tag of the base release, because the
+   publish job would replace the base kits.
+5. Select **Run workflow**.
+
+A patch run ignores **docs**, **webengine**, and **skip_modules**. It needs
+no QtWebEngine runner. The Android kits use the patched `mingw1310_64` kit
+of the same run as their host Qt, so include `mingw1310_64`.
+
+The prepare job of each kit checks the base kit before any build starts.
+The run stops in these cases:
+
+- A module commit or the kit configuration in `versions/<qt_version>.json`
+  changed since the base kit.
+- The NDK, MinGW, libclang, or Vulkan headers dependency changed since the
+  base kit.
+- A Qt Multimedia patch changed a file outside `src/plugins/`, `tests/`, and
+  the installed CMake functions (`src/*/Qt6*Macros.cmake`). The other
+  modules use the Qt Multimedia libraries, so a change of the libraries
+  needs a full build.
+- No Qt Multimedia patch changed.
+
+The patches of the other modules can differ from the base kit. These
+modules are not rebuilt, so the kit keeps the patches that built them.
+
+The stage job downloads the base archive, compares it with its `.sha256`
+file, and extracts it into the prefix. Then it builds Qt Multimedia with the
+FFmpeg of this run and installs it over the base kit. The install also
+replaces the FFmpeg libraries of the base kit.
+
+`BUILDINFO-vivace.txt` of a patched kit names the base archive, its
+release, and the vivace-qt-build commit and run that built it. It lists
+every module of the kit. The patch list has the current patches of Qt
+Multimedia and the base kit patches of the other modules. `vivace-patches/`
+has the same patches. A later patch run can use a patched kit as its base.
 
 ## How a build fits in the 6-hour job limit
 
