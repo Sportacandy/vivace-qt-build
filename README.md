@@ -285,15 +285,7 @@ that stopped part-way, `build-ffmpeg` builds FFmpeg again.
 
 After the build, and also for an FFmpeg from the cache, `build-ffmpeg` runs
 these checks with the `ffmpeg` program. They do not run for the Android
-kits and the `ios` kit, which have no programs. For `ios`,
-`tools/build-ffmpeg.sh` checks each XCFramework instead, when it builds the
-FFmpeg. A cached FFmpeg passed these checks in the job that built it.
-
-- It must have the slices `ios-arm64` and `ios-x86_64-simulator`.
-- `lipo` and `vtool` must report arm64 for iOS and x86_64 for the iOS
-  Simulator.
-- `otool -L` must show the install name `@rpath/<name>.framework/<name>`,
-  and no reference to a versioned FFmpeg dylib.
+kits and the `ios` kit, which have no programs.
 
 1. `ffmpeg -hide_banner -version` must not show `--enable-gpl` or
    `--enable-nonfree`, and `ffmpeg -hide_banner -L` must name the GNU Lesser
@@ -318,6 +310,22 @@ FFmpeg. A cached FFmpeg passed these checks in the job that built it.
 
 A failed check stops the job. `FFMPEG-CHECKS.txt` in the FFmpeg directory
 has the output of all checks.
+
+For `ios`, `tools/build-ffmpeg.sh` checks each XCFramework instead of the
+program checks, when it builds the FFmpeg:
+
+- The XCFramework must have the slices `ios-arm64` and
+  `ios-x86_64-simulator`.
+- `lipo` and `vtool` must report arm64 for iOS and x86_64 for the iOS
+  Simulator.
+- `otool -L` must show the install name `@rpath/<name>.framework/<name>`,
+  and no reference to a versioned FFmpeg dylib.
+
+These checks write no report. A failed check stops the build and prints
+its details in the log of the job that built the FFmpeg. A cached FFmpeg
+passed them in that job. For `ios`, `FFMPEG-CHECKS.txt` has the result of
+the license gate and a note that `tools/build-ffmpeg.sh` checked the
+XCFrameworks when it built the FFmpeg.
 
 ### Build FFmpeg workflow
 
@@ -1143,7 +1151,13 @@ iOS kit:
   Qt (`io.qt.ffmpegkit.<library>`), so an app cannot embed both.
 - With docs, the estimate for `ios` is about 41 hours on a 4-core runner,
   because Qt builds every file for two architectures. The `macos-15` runner
-  has 3 cores. Set `docs` to `off` to shorten the build.
+  has 3 cores, so the build can take about 55 hours. The 12 stage jobs have
+  64 hours in total (320 minutes each). The install of the host Qt and the
+  restore of the prefix also use that time, so the builds get less. So an
+  `ios` build with docs can end with items left after `s12`. Then select
+  **Re-run failed jobs** to continue, and repeat it if `s12` stops again.
+  Or set `docs` to `off`. The plan checks only that each item fits in a
+  stage, not the total.
 - Each `ios` stage job installs the whole `macos` prefix as the host Qt, and
   the macOS jobs free no disk space first. If a stage stops because the disk
   is full, set `QTCI_RUNNER_IOS` to a runner with a larger disk.
