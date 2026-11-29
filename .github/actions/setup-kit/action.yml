@@ -11,7 +11,7 @@ inputs:
     description: windows, linux or macos.
     required: true
   toolchain:
-    description: msvc, mingw, android, gcc or clang.
+    description: msvc, mingw, android, ios, gcc or clang.
     required: true
   state-dir:
     description: Directory that contains state.json and deps.json.
@@ -21,7 +21,7 @@ inputs:
     required: false
     default: "false"
   host-kit:
-    description: Kit that provides the host Qt (Android kits only).
+    description: Kit that provides the host Qt (Android and iOS kits only). Empty means no host Qt.
     required: false
     default: ""
   host-run-id:
@@ -342,7 +342,7 @@ runs:
 
     - name: Read the Qt version
       id: version
-      if: inputs.toolchain == 'android'
+      if: inputs.host-kit != ''
       shell: bash
       env:
         DEPS: ${{ inputs.state-dir }}/deps.json
@@ -352,7 +352,7 @@ runs:
 
     # The artifact name has the Qt version (see the package job of kit.yml).
     - name: Download the host Qt
-      if: inputs.toolchain == 'android'
+      if: inputs.host-kit != ''
       uses: actions/download-artifact@v8
       with:
         name: host-qt-${{ steps.version.outputs.qt_version }}-${{ inputs.host-kit }}
@@ -361,7 +361,7 @@ runs:
         github-token: ${{ github.token }}
 
     - name: Install the host Qt
-      if: inputs.toolchain == 'android'
+      if: inputs.host-kit != ''
       shell: bash
       env:
         QT_VERSION: ${{ steps.version.outputs.qt_version }}

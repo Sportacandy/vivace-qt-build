@@ -7,7 +7,7 @@
 # sources, sets up the toolchain environment (vcvars64, MinGW, NDK), and
 # passes everything in these environment variables:
 #
-#   FF_TARGET        msvc, mingw, linux, macos, or android
+#   FF_TARGET        msvc, mingw, linux, macos, android, or ios
 #   FF_LICENSE       the license that FFmpeg must report, for example
 #                    "LGPL version 2.1 or later"
 #   FF_SRC           extracted FFmpeg source directory
@@ -24,6 +24,13 @@
 #   FF_JOBS          parallel jobs
 #   TOOLS_BIN        directory with meson, ninja, and cmake
 #   ANDROID_NDK, ANDROID_ABI, ANDROID_API   android only
+#   FF_IOS_MIN       ios only: the minimum iOS version
+#
+# For ios, the script runs itself once per slice (FF_IOS_SLICE=device for
+# arm64 iPhoneOS, simulator for the x86_64 iOS Simulator, as in the iOS
+# FFmpeg of Qt). Then it makes one framework per library and slice, and joins
+# the slices of each library into lib/lib<name>.xcframework, the layout that
+# Qt Multimedia looks for on iOS.
 #
 # On Windows, the script runs in MSYS2 bash. The paths in the variables use
 # Windows form (C:/...).
@@ -45,7 +52,7 @@ done
 
 case "$FF_TARGET" in
     msvc|mingw) WINDOWS=1 ;;
-    linux|macos|android) WINDOWS=0 ;;
+    linux|macos|android|ios) WINDOWS=0 ;;
     *) echo "unknown FF_TARGET: $FF_TARGET" >&2; exit 2 ;;
 esac
 
@@ -71,6 +78,157 @@ DEPS="$WORK/deps"
 DEPS_MIXED=$(mixed_path "$DEPS")
 export PATH
 PATH="$(unix_path "$TOOLS_BIN"):$PATH"
+
+# ------------------------------------------------------------- iOS slices
+# The FFmpeg libraries that the iOS frameworks contain: the five that Qt
+# Multimedia needs, and avfilter for the deinterlace patch.
+IOS_LIBS="libavcodec libavformat libavutil libswresample libswscale libavfilter"
+
+if [ "$FF_TARGET" = ios ] && [ -z "${FF_IOS_SLICE:-}" ]; then
+    : "${FF_IOS_MIN:?}"
+    if [ "$(uname -s)" != Darwin ]; then
+        echo "The ios FFmpeg needs a Mac with Xcode; this is $(uname -s)" >&2
+        exit 1
+    fi
+    rm -rf "$OUT"
+    for slice in device simulator; do
+        FF_IOS_SLICE=$slice FF_WORK="$WORK/$slice" FF_OUT="$WORK/$slice/out" \
+            bash "${BASH_SOURCE[0]}"
+    done
+
+    # One framework per library and slice, as in the iOS FFmpeg of Qt
+    # (coin/provisioning/common/macos/install-ffmpeg-ios.sh): the binary is
+    # the dylib, its install name is @rpath/<name>.framework/<name>, and it
+    # finds the other FFmpeg libraries in their frameworks.
+    for slice in device simulator; do
+        case "$slice" in
+            device)    platform=iPhoneOS ;;
+            simulator) platform=iPhoneSimulator ;;
+        esac
+        for lib in $IOS_LIBS; do
+            fw="$WORK/$slice/frameworks/$lib.framework"
+            mkdir -p "$fw"
+            cp -L "$WORK/$slice/out/lib/$lib.dylib" "$fw/$lib"
+            install_name_tool -id "@rpath/$lib.framework/$lib" "$fw/$lib"
+            otool -L "$fw/$lib" | awk '/\t/ {print $1}' | while read -r dep; do
+                case "$dep" in
+                    @rpath/lib*.dylib)
+                        name=${dep#@rpath/}
+                        name=${name%%.*}
+                        install_name_tool -change "$dep" "@rpath/$name.framework/$name" "$fw/$lib" ;;
+                esac
+            done
+            # install_name_tool invalidates the signature that the linker
+            # made. An app signs the frameworks again when it embeds them.
+            codesign --force --sign - "$fw/$lib"
+            version=$(sed -n 's/^Version: *//p' "$WORK/$slice/out/lib/pkgconfig/$lib.pc")
+            cat > "$fw/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>$lib</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.qt.ffmpegkit.$lib</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>$lib</string>
+    <key>CFBundlePackageType</key>
+    <string>FMWK</string>
+    <key>CFBundleShortVersionString</key>
+    <string>$version</string>
+    <key>CFBundleVersion</key>
+    <string>$version</string>
+    <key>CFBundleSignature</key>
+    <string>????</string>
+    <key>MinimumOSVersion</key>
+    <string>$FF_IOS_MIN</string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>$platform</string>
+    </array>
+    <key>NSPrincipalClass</key>
+    <string></string>
+</dict>
+</plist>
+EOF
+        done
+    done
+
+    mkdir -p "$OUT/lib"
+    for lib in $IOS_LIBS; do
+        xcodebuild -create-xcframework \
+            -framework "$WORK/device/frameworks/$lib.framework" \
+            -framework "$WORK/simulator/frameworks/$lib.framework" \
+            -output "$OUT/lib/$lib.xcframework"
+    done
+    # The headers, the pkg-config files (Qt reads the dependencies of each
+    # library from them), and the license line are the same in both slices.
+    # The configure line differs: ffmpeg-config-simulator.txt has that of
+    # the Simulator slice, so that a user can build its frameworks again.
+    cp -R "$WORK/device/out/include" "$OUT/"
+    cp -R "$WORK/device/out/lib/pkgconfig" "$OUT/lib/"
+    cp -R "$WORK/device/out/licenses" "$OUT/"
+    cp "$WORK/simulator/out/licenses/ffmpeg-config.txt" "$OUT/licenses/ffmpeg-config-simulator.txt"
+
+    # Each XCFramework must have both slices, and each slice must be built
+    # for its platform and architecture.
+    for lib in $IOS_LIBS; do
+        xcf="$OUT/lib/$lib.xcframework"
+        for id in ios-arm64 ios-x86_64-simulator; do
+            if ! grep -q "<string>$id</string>" "$xcf/Info.plist"; then
+                echo "$xcf has no $id slice:" >&2
+                cat "$xcf/Info.plist" >&2
+                exit 1
+            fi
+        done
+        for check in "ios-arm64 arm64 IOS" "ios-x86_64-simulator x86_64 IOSSIMULATOR"; do
+            read -r id arch platform <<< "$check"
+            bin="$xcf/$id/$lib.framework/$lib"
+            archs=$(lipo -archs "$bin")
+            build=$(xcrun vtool -show-build "$bin")
+            if [ "$archs" != "$arch" ] || ! grep -Eq "platform $platform\$" <<< "$build"; then
+                echo "$bin is not $arch for $platform (lipo: $archs):" >&2
+                echo "$build" >&2
+                exit 1
+            fi
+            # The install name and every reference to another FFmpeg library
+            # must point into a framework, not to a versioned dylib.
+            names=$(otool -L "$bin" | awk '/\t/ {print $1}')
+            if ! grep -qx "@rpath/$lib.framework/$lib" <<< "$names" \
+               || grep -Eq '^@rpath/lib[^/]*\.dylib$' <<< "$names"; then
+                echo "$bin has install names that do not point into frameworks:" >&2
+                echo "$names" >&2
+                exit 1
+            fi
+        done
+    done
+    echo "FFmpeg for ios installed in $OUT"
+    exit 0
+fi
+
+if [ "$FF_TARGET" = ios ]; then
+    # One slice of the iOS FFmpeg, a cross build with the SDK of the slice.
+    : "${FF_IOS_MIN:?}"
+    case "$FF_IOS_SLICE" in
+        device)
+            IOS_SDK=iphoneos; IOS_ARCH=arm64; ARCH=aarch64
+            IOS_MINFLAG="-miphoneos-version-min=$FF_IOS_MIN" ;;
+        simulator)
+            IOS_SDK=iphonesimulator; IOS_ARCH=x86_64; ARCH=x86_64
+            IOS_MINFLAG="-mios-simulator-version-min=$FF_IOS_MIN" ;;
+        *) echo "unknown FF_IOS_SLICE: $FF_IOS_SLICE" >&2; exit 2 ;;
+    esac
+    # The minimum version comes from IOS_MINFLAG, not from the environment.
+    unset MACOSX_DEPLOYMENT_TARGET
+    IOS_SYSROOT=$(xcrun --sdk "$IOS_SDK" --show-sdk-path)
+    IOS_CC=$(xcrun --sdk "$IOS_SDK" -f clang)
+    IOS_CXX=$(xcrun --sdk "$IOS_SDK" -f clang++)
+fi
 
 if [ "$FF_TARGET" = msvc ]; then
     # MSYS2 has its own link.exe (coreutils). The MSVC linker must come first.
@@ -136,6 +294,47 @@ cpu = '$CPU'
 endian = 'little'
 EOF
     meson_args+=(--cross-file "$WORK/android-cross.ini")
+fi
+
+if [ "$FF_TARGET" = ios ]; then
+    case "$FF_IOS_SLICE" in
+        device)    IOS_SUBSYSTEM=ios ;;
+        simulator) IOS_SUBSYSTEM=ios-simulator ;;
+    esac
+    ios_flags="'-arch', '$IOS_ARCH', '-isysroot', '$IOS_SYSROOT', '$IOS_MINFLAG'"
+    cat > "$WORK/ios-cross.ini" <<EOF
+[binaries]
+c = '$IOS_CC'
+cpp = '$IOS_CXX'
+ar = '$(xcrun --sdk "$IOS_SDK" -f ar)'
+strip = '$(xcrun --sdk "$IOS_SDK" -f strip)'
+pkg-config = 'pkg-config'
+
+[properties]
+# The device slice has the CPU of an Apple silicon Mac, but its programs
+# are for iOS and do not run on macOS.
+needs_exe_wrapper = true
+
+[built-in options]
+c_args = [$ios_flags]
+cpp_args = [$ios_flags]
+c_link_args = [$ios_flags]
+cpp_link_args = [$ios_flags]
+
+[host_machine]
+system = 'darwin'
+subsystem = '$IOS_SUBSYSTEM'
+kernel = 'xnu'
+cpu_family = '$ARCH'
+cpu = '$IOS_ARCH'
+endian = 'little'
+EOF
+    meson_args+=(--cross-file "$WORK/ios-cross.ini")
+    if [ "$FF_IOS_SLICE" = simulator ]; then
+        # No x86 assembly in the Simulator slice: it would need nasm, and
+        # the speed of the Simulator does not matter.
+        meson_args+=(-Denable_asm=false)
+    fi
 fi
 
 meson setup "${meson_args[@]}" "$(mixed_path "$WORK/dav1d-build")" "$DAV1D_SRC"
@@ -264,8 +463,9 @@ if [ "$WINDOWS" = 1 ]; then
     # the ":" in D:/... as a list separator. This keeps the MSYS2 path.
     export MSYS2_ENV_CONV_EXCL=PKG_CONFIG_PATH
 fi
-if [ "$FF_TARGET" = android ]; then
-    # Cross build: the .pc files of the Linux host are not for Android.
+if [ "$FF_TARGET" = android ] || [ "$FF_TARGET" = ios ]; then
+    # Cross build: the .pc files of the host (Linux, or Homebrew on the Mac)
+    # are not for Android or iOS.
     export PKG_CONFIG_LIBDIR="$PKG_CONFIG_PATH"
 fi
 
@@ -370,6 +570,9 @@ meson_args=(
 )
 if [ "$FF_TARGET" = android ]; then
     meson_args+=(--cross-file "$WORK/android-cross.ini")
+fi
+if [ "$FF_TARGET" = ios ]; then
+    meson_args+=(--cross-file "$WORK/ios-cross.ini")
 fi
 
 x86=0
@@ -774,6 +977,27 @@ case "$FF_TARGET" in
             # 16 KB page alignment is required for apps that target Android 15.
             "--extra-ldflags=-Wl,-z,max-page-size=16384"
         ) ;;
+    ios)
+        # As in the iOS FFmpeg of Qt: install names relative to @rpath. The
+        # frameworks get their final install names after the build.
+        args+=(
+            --enable-cross-compile
+            --target-os=darwin
+            --arch="$IOS_ARCH"
+            --sysroot="$IOS_SYSROOT"
+            --cc="$IOS_CC"
+            --cxx="$IOS_CXX"
+            --extra-cflags="-arch $IOS_ARCH $IOS_MINFLAG"
+            --extra-cxxflags="-arch $IOS_ARCH $IOS_MINFLAG"
+            --extra-objcflags="-arch $IOS_ARCH $IOS_MINFLAG"
+            # The framework step makes the install names longer; the header
+            # padding gives install_name_tool room for them.
+            --extra-ldflags="-arch $IOS_ARCH $IOS_MINFLAG -Wl,-headerpad_max_install_names"
+            --install-name-dir=@rpath
+        )
+        if [ "$FF_IOS_SLICE" = simulator ]; then
+            args+=(--disable-x86asm)
+        fi ;;
 esac
 
 mkdir -p "$WORK/ffmpeg-build"

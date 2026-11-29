@@ -113,15 +113,23 @@ This README and the code use these terms with one meaning each.
 The Qt Multimedia patches are in
 [`patches/6.12.0/qtmultimedia/`](patches/6.12.0/qtmultimedia/).
 They are copies of the files in the Vivace repository at commit `2045359`
-("Bump Qt to 6.12.0"), with one change: the license. The files that the
-patches add are under `LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only`, as
-Qt Multimedia is. At that commit, they were under `GPL-3.0-or-later`. Each
-patch file starts with a description of the problem and the change.
+("Bump Qt to 6.12.0"), with two changes:
+
+- The license. The files that the patches add are under
+  `LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only`, as Qt Multimedia is. At
+  that commit, they were under `GPL-3.0-or-later`.
+- The deinterlace patch also adds `avfilter` to the FFmpeg frameworks that
+  `qt_add_ios_ffmpeg_libraries()` embeds in an iOS app. On iOS, the FFmpeg
+  plugin of Qt Multimedia does not link FFmpeg; the app links the
+  frameworks. Without `libavfilter.xcframework`, an iOS app that uses the
+  plugin does not link.
+
+Each patch file starts with a description of the problem and the change.
 
 | Patch | Change |
 |-------|--------|
 | `qtmultimedia-av1-hwaccel-disable.patch` | Uses only the `libdav1d` software decoder for AV1, because AV1 hardware decoding can hang. |
-| `qtmultimedia-deinterlace.patch` | Adds Yadif and Bwdif deinterlacing with an FFmpeg `avfilter` graph. |
+| `qtmultimedia-deinterlace.patch` | Adds Yadif and Bwdif deinterlacing with an FFmpeg `avfilter` graph, and adds `avfilter` to the frameworks of `qt_add_ios_ffmpeg_libraries()`. |
 | `qtmultimedia-subtitle-bitmap.patch` | Fixes a crash on bitmap subtitles (DVD, PGS, DVB) and adds bitmap subtitle display. |
 | `qtmultimedia-wsola-pitch-compensation.patch` | Uses WSOLA (SoundTouch) for pitch compensation above 1x playback speed. |
 
@@ -162,6 +170,7 @@ kit:
 | `gcc_arm64_ubuntu` | GCC, on the Linux arm64 runner of the kit | Not released as LGPL. The kit archive and the release have its source. The [GPL FFmpeg](#gpl-ffmpeg) release has a GPL build for this kit. |
 | `macos` | Clang, on the macOS runner of the kit (arm64 only) | `ffmpeg-7.1.5-lgpl-macos-arm64.tar.xz` |
 | `android_arm64_v8a`, `android_x86_64` | The Android NDK, on `ubuntu-24.04` | Not released as LGPL. The [GPL FFmpeg](#gpl-ffmpeg) release has a GPL build for these kits. |
+| `ios` | Clang with the iOS SDKs, on the macOS runner of the kit, for the device (arm64) and the Simulator (x86_64) | `ffmpeg-7.1.5-lgpl-ios.tar.xz` |
 
 ### Contents
 
@@ -180,6 +189,12 @@ source archive has a SHA-256 checksum in the recipe.
   - MinGW: iconv is off.
   - MSVC: zlib 1.3.2 is a part (`--enable-zlib`), as in the FFmpeg of Qt.
     The other kits use the zlib of the system or of MinGW.
+  - iOS: no programs, as in the FFmpeg of Qt for iOS. AudioToolbox is off,
+    as the Qt guide to building FFmpeg for iOS advises. Each library is an XCFramework (`lib/lib<name>.xcframework`) with
+    a device slice (arm64) and a Simulator slice (x86_64). The Simulator
+    slice has no x86 assembly code. `licenses/ffmpeg-config.txt` has the
+    configure line of the device slice, and
+    `licenses/ffmpeg-config-simulator.txt` that of the Simulator slice.
 - Linked statically into the FFmpeg libraries:
 
   | Part | License | Kits |
@@ -195,7 +210,7 @@ source archive has a SHA-256 checksum in the recipe.
 - Headers only: nv-codec-headers 12.0.16.1 (MIT, NVIDIA) on Windows and
   Linux, and the AMF headers 1.4.36 (MIT, AMD) on Windows.
 - The encoders of the platform SDKs: Media Foundation on Windows, VA-API on
-  Linux, and VideoToolbox on macOS.
+  Linux, and VideoToolbox on macOS and iOS.
 
 The decoders, demuxers, and muxers of FFmpeg stay on, for example the
 `mpeg2video`, `h264`, `hevc`, `aac`, `ac3`, and `mov_text` decoders, and the
@@ -215,6 +230,7 @@ Hardware and operating system encoders:
 | `gcc_arm64`, `gcc_arm64_ubuntu` | VA-API: `h264_vaapi`, `hevc_vaapi`, `av1_vaapi`. The `linux_arm64` option set (`ffmpeg_options` of the kit) leaves out QSV, which is x86 only, and NVENC, because the target boards have no NVIDIA GPU. Raspberry Pi has no VA-API driver, and the common options turn off V4L2 M2M, so the kit has no hardware encoder on Raspberry Pi. |
 | `macos` | VideoToolbox: `h264_videotoolbox`, `hevc_videotoolbox`. |
 | `android_arm64_v8a`, `android_x86_64` | MediaCodec encoders of FFmpeg. The Android FFmpeg has no programs, so the checks do not list them. |
+| `ios` | VideoToolbox: `h264_videotoolbox`, `hevc_videotoolbox`. The iOS FFmpeg has no programs, so the checks do not list them. |
 
 Software encoders, on all kits:
 
@@ -269,7 +285,15 @@ that stopped part-way, `build-ffmpeg` builds FFmpeg again.
 
 After the build, and also for an FFmpeg from the cache, `build-ffmpeg` runs
 these checks with the `ffmpeg` program. They do not run for the Android
-kits, which have no programs.
+kits and the `ios` kit, which have no programs. For `ios`,
+`tools/build-ffmpeg.sh` checks each XCFramework instead, when it builds the
+FFmpeg. A cached FFmpeg passed these checks in the job that built it.
+
+- It must have the slices `ios-arm64` and `ios-x86_64-simulator`.
+- `lipo` and `vtool` must report arm64 for iOS and x86_64 for the iOS
+  Simulator.
+- `otool -L` must show the install name `@rpath/<name>.framework/<name>`,
+  and no reference to a versioned FFmpeg dylib.
 
 1. `ffmpeg -hide_banner -version` must not show `--enable-gpl` or
    `--enable-nonfree`, and `ffmpeg -hide_banner -L` must name the GNU Lesser
@@ -317,7 +341,8 @@ Each kit uploads these files as the workflow artifact
 
 - `<name>.zip` or `<name>.tar.xz`, and its `.sha256` file. The archive has
   `bin/`, `include/`, `lib/`, `licenses/`, and `FFMPEG-CHECKS.txt`. An
-  Android archive has no `bin/` (no programs).
+  Android or iOS archive has no `bin/` (no programs). In the iOS archive,
+  `lib/` has one XCFramework for each library.
 - `<name>-checks.txt`: the output of the checks.
 - `<name>-source.tar`: the source archives of FFmpeg and its parts, and
   `FFMPEG-SOURCE.txt`.
@@ -338,7 +363,7 @@ end of this section are for the LGPL FFmpeg: the kit archives and the
 | Form | Where | Contents |
 |------|-------|----------|
 | Kit archive | **Build Qt** releases, `qt-<qt_version>-<kit>` artifacts | Libraries, and license files in `licenses/ffmpeg/` |
-| FFmpeg archive | **Build FFmpeg** releases, `ffmpeg-release-<license>-<kit>` artifacts | Libraries, `ffmpeg` and `ffprobe` (not in the Android archives), headers, import libraries (Windows), pkg-config files, `FFMPEG-CHECKS.txt`, and license files in `licenses/` |
+| FFmpeg archive | **Build FFmpeg** releases, `ffmpeg-release-<license>-<kit>` artifacts | Libraries, `ffmpeg` and `ffprobe` (not in the Android and iOS archives), headers, import libraries (Windows), pkg-config files, `FFMPEG-CHECKS.txt`, and license files in `licenses/` |
 | Intermediate artifacts of a **Build Qt** run | `ffmpeg-<kit>`, `state-<kit>-...`, `host-qt-<qt_version>-<kit>` (7 days) | The FFmpeg directory, or a prefix that contains FFmpeg. Each saved prefix also has `BUILDINFO-vivace.txt`, `vivace-patches/`, and `vivace-build/`. |
 
 Each form comes with a source archive from the same place: `<kit archive
@@ -367,8 +392,9 @@ recipe, and checks that the text files are there. A **Build Qt** run also
 uploads this archive as the artifact `ffmpeg-source-<kit>`, next to the
 `ffmpeg-<kit>` artifact that the stage jobs use.
 
-Each FFmpeg library is a shared library (a DLL, `.so`, or `.dylib` file). A
-user can replace it with another build of the same FFmpeg version. One
+Each FFmpeg library is a shared library (a DLL, `.so`, or `.dylib` file, or
+on iOS a framework in an XCFramework). A user can replace it with another
+build of the same FFmpeg version. One
 exception: a kit built with `webengine` also contains the FFmpeg of
 Chromium, compiled into Qt WebEngine Core. That FFmpeg is LGPL too, but it
 is not a separate library, and the checks of this section do not cover it.
@@ -529,13 +555,15 @@ kit archive.
 | `gcc_arm64` | `ubuntu-24.04-arm`, in a `debian:bookworm` container | None | `qt-6.12.0-oss-self-built-linux_arm64.tar.xz` |
 | `gcc_arm64_ubuntu` | `ubuntu-24.04-arm` | None | `qt-6.12.0-oss-self-built-linux_arm64_ubuntu.tar.xz` |
 | `macos` | `macos-15` (arm64) | `6.11.1/qtmake6-macos.sh` | `qt-6.12.0-oss-self-built-macos_arm64.tar.xz` |
+| `ios` | `macos-15` (arm64) | None | `qt-6.12.0-oss-self-built-ios.tar.xz` |
 
 Each archive has one top-level directory, `6.12.0/<kit>/`. Extract it into the
 prefix root (`C:\Qt`, `/opt/Qt`, or `~/Qt`) to get the same prefix that the
 build used.
 
 The Android kits use the `mingw1310_64` kit as the host Qt (`QT_HOST_PATH`),
-the same as the local `*-on-mingw-1310.bat` scripts.
+the same as the local `*-on-mingw-1310.bat` scripts. The `ios` kit uses the
+`macos` kit as the host Qt.
 
 The `gcc_arm64` kit is for Linux on arm64 based on Debian 12, for example
 Raspberry Pi OS (Legacy, 64-bit), the release for Debian 12 "bookworm".
@@ -558,9 +586,29 @@ glibc 2.39 and ICU 74, and runs on Ubuntu 24.04 on arm64, but not on
 Debian 12. It also has no docs, and its QtWebEngine needs a self-hosted
 Ubuntu 24.04 arm64 runner.
 
+The `ios` kit is Qt for iOS, cross-built on the macOS runner with the
+`macos` kit as the host Qt (`-qt-host-path`). Its configure options follow
+the Qt documentation (Qt for iOS - Building from Source) and the `macos`
+kit, because no local script exists for iOS:
+
+- `-platform macx-ios-clang` without `-sdk`. This is the default of the Qt
+  documentation: qtbase then builds each file for arm64 (the device) and
+  x86_64 (the iOS Simulator). On a Mac with Apple silicon, the Simulator
+  runs the x86_64 code with Rosetta. The Qt CI builds each SDK separately
+  instead, so the first `ios` build is the first test of this mode.
+- Qt for iOS is static: the kit has static libraries and static plugins.
+- The kit has no Qt WebEngine. Qt WebView uses the web view of iOS.
+- Qt Multimedia installs the FFmpeg XCFrameworks in `lib/ffmpeg/`. An app
+  that uses Qt Multimedia must call `qt_add_ios_ffmpeg_libraries(<target>)`
+  in its CMake project (CMake 3.28 or later). That command links the
+  frameworks and embeds them in the app bundle.
+- Use the Xcode generator for an app (`qt-cmake -G Xcode`). With Ninja, the
+  CMake toolchain file of Qt builds an app for the first architecture only,
+  arm64 for the device.
+
 The configure options of each kit are in
 [`versions/6.12.0.json`](versions/6.12.0.json), under `kits`. They follow the
-local scripts. The section [Differences from the local scripts](#differences-from-the-local-scripts)
+local scripts, where a kit has one. The section [Differences from the local scripts](#differences-from-the-local-scripts)
 lists every change.
 
 ## Build a kit
@@ -605,7 +653,7 @@ Compare the result with the `.sha256` file before you use it.
 | `webengine` | `false` | Build QtWebEngine for `msvc2022_64`, `gcc_64`, and `macos`, and for `gcc_arm64` and `gcc_arm64_ubuntu` when their `QTCI_RUNNER_WEBENGINE_<KIT>` variable is set (without it, these two ignore the input). It needs a runner without the 6-hour limit. Read [QtWebEngine](#qtwebengine) first. |
 | `skip_modules` | empty | Comma-separated modules to leave out, for example `qtcoap,qtgrpc`. |
 | `release_tag` | empty | Upload the archives to this release. Empty means artifacts only. It must be a valid tag name that starts with a letter or digit and has only letters, digits, `.`, `_`, `+`, and `-`. |
-| `host_run_id` | empty | For Android kits only: the ID of an earlier run that built `mingw1310_64`. Empty means this run. |
+| `host_run_id` | empty | For the cross kits only: the ID of an earlier run that built the host kit. The host kit is `mingw1310_64` for the Android kits and `macos` for `ios`. Empty means this run. |
 
 To build only the Android kits, use the MinGW kit of an earlier run. Set
 `kits` to `android_arm64_v8a,android_x86_64` and `host_run_id` to the ID of
@@ -613,13 +661,18 @@ that run. That run must be a **Build Qt** run that you started from the
 **Actions** tab of this repository, and it must have built `mingw1310_64` of
 the same Qt version. Its saved MinGW state stays available for 7 days. If
 `kits` contains `mingw1310_64` and an Android kit, do not set `host_run_id`;
-the workflow stops with an error in that case.
+the workflow stops with an error in that case. The `ios` kit works the same
+way with the `macos` kit: set `kits` to `ios` and `host_run_id` to a run that
+built `macos`, or build `macos,ios` together without `host_run_id`. A run
+that has more than one cross kit and sets `host_run_id` needs every host kit
+from that one run.
 
 The first job, `check-inputs`, checks the inputs before any kit starts:
 
 - the kit names, the Qt version format, and the release tag format;
 - for `host_run_id`: the workflow, the event, and the repository of that run,
-  and its `host-qt-<qt_version>-mingw1310_64` artifact;
+  and its `host-qt-<qt_version>-<host kit>` artifact for each selected
+  cross kit;
 - the plan of each selected kit with the runner variables. So an item that
   cannot fit in a stage job, for example QtWebEngine without a QtWebEngine
   runner, stops the run at once.
@@ -686,10 +739,10 @@ flowchart LR
   no file of the module. Such a module passes with a warning, and its examples
   are not copied. qtactiveqt is different: outside Windows, it builds only its
   documentation and does not print this message. So the `skip` lists of the
-  Linux, macOS, and Android kits contain qtactiveqt. On macOS, the configure
+  Linux, macOS, iOS, and Android kits contain qtactiveqt. On macOS, the configure
   step of qtwayland says "QtWayland is missing required dependencies" and
-  also does not print this message, so the `skip` list of `macos` contains
-  qtwayland. qtopenapi needs the OpenAPI Generator (a Java `.jar` file) to
+  also does not print this message, so the `skip` lists of `macos` and `ios`
+  contain qtwayland. qtopenapi needs the OpenAPI Generator (a Java `.jar` file) to
   build. The runners do not have it, so its configure step says "Not all
   build dependencies were found", and the `skip` list of every kit contains
   qtopenapi. `qtdoc` installs nothing by design (`installs_nothing: true` of the
@@ -702,9 +755,9 @@ flowchart LR
   `release_tag`), and then deletes the per-job state artifacts. So a re-run
   of a `package` job after `publish` succeeded fails; start a new run
   instead.
-- `package` of `mingw1310_64` also saves the final state as the artifact
-  `host-qt-<qt_version>-mingw1310_64`. The Android kits use it as their host
-  Qt.
+- `package` of a host kit also saves the final state as the artifact
+  `host-qt-<qt_version>-<kit>`: `mingw1310_64` for the Android kits, and
+  `macos` for `ios`. The cross kits use it as their host Qt.
 
 If an item fails, the job saves the items that finished before it. If the
 last stage job (`s12`) or the `webengine` job stops with items left, that job
@@ -768,7 +821,7 @@ them in **Settings** > **Secrets and variables** > **Actions** > **Variables**.
 | `QTCI_RUNNER_<KIT>` | not set | One kit, for example `QTCI_RUNNER_MSVC2022_64`. |
 | `QTCI_RUNNER_WINDOWS` | `windows-2022` | `msvc2022_64`, `mingw1310_64`, both Android kits. |
 | `QTCI_RUNNER_LINUX` | `ubuntu-24.04` | `gcc_64`. Not the arm64 kits: only `QTCI_RUNNER_GCC_ARM64` and `QTCI_RUNNER_GCC_ARM64_UBUNTU` set their runners, and the default is `ubuntu-24.04-arm`. The runner of `gcc_arm64` must be a GitHub-hosted arm64 runner. |
-| `QTCI_RUNNER_MACOS` | `macos-15` | `macos`. |
+| `QTCI_RUNNER_MACOS` | `macos-15` | `macos`, and `ios` when `QTCI_RUNNER_IOS` is not set. |
 | `QTCI_STAGE_MINUTES` | `350` | The timeout of each stage job. |
 | `QTCI_RUNNER_WEBENGINE_<KIT>` | not set | QtWebEngine and Qt WebView of one kit: `MSVC2022_64`, `GCC_64`, `MACOS`, `GCC_ARM64`, or `GCC_ARM64_UBUNTU`. Read [QtWebEngine](#qtwebengine). |
 | `QTCI_WEBENGINE_MINUTES` | `1380` | The timeout of the `webengine` job. |
@@ -860,7 +913,7 @@ cores) needs a faster runner or more than one job:
 - The job continues a kept build directory only if nothing that the
   configure step used has changed: the kit, the module commit, the patches,
   `versions/<qt_version>.json`, `tools/qtci.py`, the pinned dependencies, the
-  modules in the prefix, the prefix path, the host Qt (Android kits), and the
+  modules in the prefix, the prefix path, the host Qt (Android and iOS kits), and the
   compiler version.
   Otherwise it deletes the directory and starts again. The job does not check
   the paths of the dependencies or the versions of tools such as CMake, Ninja,
@@ -1067,6 +1120,34 @@ GPL FFmpeg:
   build uses the MSYS2 pkgconf, which comes before the Windows directories
   in `PATH`.
 
+iOS kit:
+
+- Nobody has built the `ios` kit yet, and no app has used it on a device or
+  in the Simulator.
+- Qt for iOS is static, so Qt Multimedia records the `FFMPEG_DIR` of the
+  build, a directory of the runner. No app has shown yet whether its
+  configure step needs FFmpeg again. If it does, extract
+  `ffmpeg-7.1.5-lgpl-ios.tar.xz` and pass its directory as `FFMPEG_DIR`.
+- The Simulator libraries of Qt and FFmpeg are x86_64 only, as in the
+  default Qt build. On a Mac with Apple silicon, the Simulator runs them with
+  Rosetta. The kit has no arm64 Simulator libraries.
+- The first `ios` build must also build `macos`, in the same run or in the
+  run that `host_run_id` names. `macos` builds before this kit existed did
+  not save the `host-qt-<qt_version>-macos` artifact.
+- A `macos` build now also saves its prefix as that artifact, for 7 days,
+  which uses artifact storage.
+- There is no GPL FFmpeg for iOS.
+- The iOS FFmpeg frameworks have no debug symbols (dSYM files), unlike the
+  iOS FFmpeg of Qt.
+- The iOS FFmpeg frameworks use the bundle identifiers of the iOS FFmpeg of
+  Qt (`io.qt.ffmpegkit.<library>`), so an app cannot embed both.
+- With docs, the estimate for `ios` is about 41 hours on a 4-core runner,
+  because Qt builds every file for two architectures. The `macos-15` runner
+  has 3 cores. Set `docs` to `off` to shorten the build.
+- Each `ios` stage job installs the whole `macos` prefix as the host Qt, and
+  the macOS jobs free no disk space first. If a stage stops because the disk
+  is full, set `QTCI_RUNNER_IOS` to a runner with a larger disk.
+
 Build results:
 
 - The install check covers only the parts that `installs`, `installs_if`,
@@ -1152,6 +1233,8 @@ Build results:
   uses `ffmpeg -L`.
 - The Android FFmpeg has no programs and no libaribcaption, and of the
   hardware encoders it has only the MediaCodec ones. It is not released.
+- The iOS FFmpeg has no programs and no libaribcaption, and of the hardware
+  encoders it has only the VideoToolbox ones.
 - libvpl and libaribcaption come from GitHub tag archives. If GitHub makes
   such an archive again with other bytes, the checksum check fails. Then
   update the checksum in the recipe.
@@ -1173,8 +1256,8 @@ Build results:
   FFmpeg 7.1, because Vivace tested the patches with 7.1.
 - The FFmpeg cache key does not contain the compiler version. After a runner
   image update, the cache can give an FFmpeg that an older compiler built.
-- With `host_run_id`, the Android kits check only the Qt version of the host
-  Qt, not its module commits.
+- With `host_run_id`, the cross kits (Android and `ios`) check only the Qt
+  version of the host Qt, not its module commits.
 - The QtWebEngine prefix moves from a GitHub-hosted path to
   `QTCI_PREFIX_ROOT` on the self-hosted runner. This is not tested yet.
 
@@ -1208,7 +1291,8 @@ Time and re-runs:
   its name in the run. It does not check that this number is lower than its
   own attempt.
 - The Android kits start only if the whole `mingw1310_64` workflow
-  succeeded, also its `publish` job. If only `publish` failed, select
+  succeeded, also its `publish` job. The `ios` kit waits for the whole
+  `macos` workflow in the same way. If only `publish` failed, select
   **Re-run failed jobs**.
 - The workflow does not check the format of a runner variable that starts
   with `[`. Invalid JSON fails when GitHub creates the job, with an unclear
@@ -1351,14 +1435,15 @@ The workflows follow the local scripts, with these changes:
 | Android OpenSSL | `C:/opt/OpenSSL-Android-<abi>` | KDAB `android_openssl`, `ssl_3`, same layout | The newest commit when `prepare` runs. All jobs of a run use the same commit. |
 | libclang | LLVM 19.1.7 | Qt prebuilt libclang 20.1.0 | The version that the Qt 6.12 CI uses. |
 | Vulkan | Vulkan SDK 1.3.261 | Vulkan-Headers `v1.3.261` | Qt needs only the headers. |
-| FFmpeg runtime files | MSVC copies `postproc-58.dll` | MSVC, MinGW, Linux, and macOS copy `avfilter` into the prefix. No kit has `postproc`. | The deinterlace patch needs `avfilter`. `postproc` is GPL code, and the patches do not use it. |
+| FFmpeg runtime files | MSVC copies `postproc-58.dll` | MSVC, MinGW, Linux, and macOS copy `avfilter` into the prefix. On iOS, Qt Multimedia installs `libavfilter.xcframework` in `lib/ffmpeg/` with the other FFmpeg frameworks. No kit has `postproc`. | The deinterlace patch needs `avfilter`. `postproc` is GPL code, and the patches do not use it. |
 | macOS docs | No libclang | Qt prebuilt libclang | `qdoc` needs libclang. |
 | Notifications | `mailx` mail | Workflow status | Not needed on GitHub. |
 
 The scripts for Linux and macOS are for Qt 6.11.1. Nobody has built Qt 6.12.0
 with them yet, so the `gcc_64` and `macos` kits are less tested. The
 `gcc_arm64` and `gcc_arm64_ubuntu` kits have no local script, and nobody
-has built them yet.
+has built them yet. The `ios` kit also has no local script; it follows the
+Qt documentation for iOS and the `macos` kit.
 
 ## Add a Qt version
 

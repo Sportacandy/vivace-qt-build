@@ -11,7 +11,8 @@
 #   QTCI_RUNNER_<KIT>, QTCI_RUNNER_WINDOWS, QTCI_RUNNER_LINUX, QTCI_RUNNER_MACOS
 # A runner value can be a label ("windows-2022") or a JSON array of labels.
 # The Android FFmpeg is cross-compiled on ubuntu-24.04, as in kit.yml, and the
-# FFmpeg of a container kit (gcc_arm64) is built in its container image.
+# FFmpeg of a container kit (gcc_arm64) is built in its container image. The
+# iOS FFmpeg is cross-compiled on the runner of the ios kit (a Mac).
 
 name: Build FFmpeg
 
@@ -30,7 +31,7 @@ on:
           - gpl
         default: lgpl
       kits:
-        description: 'Comma-separated kits without spaces, or "all" (every kit in the release map of the license). lgpl: msvc2022_64,mingw1310_64,gcc_64,macos. gpl: mingw1310_64,gcc_64,gcc_arm64,gcc_arm64_ubuntu,macos,android_arm64_v8a,android_x86_64'
+        description: 'Comma-separated kits without spaces, or "all" (every kit in the release map of the license). lgpl: msvc2022_64,mingw1310_64,gcc_64,macos,ios. gpl: mingw1310_64,gcc_64,gcc_arm64,gcc_arm64_ubuntu,macos,android_arm64_v8a,android_x86_64'
         default: all
         required: true
       release_tag:
@@ -75,6 +76,7 @@ jobs:
           RUNNER_GCC_ARM64: ${{ vars.QTCI_RUNNER_GCC_ARM64 || 'ubuntu-24.04-arm' }}
           RUNNER_GCC_ARM64_UBUNTU: ${{ vars.QTCI_RUNNER_GCC_ARM64_UBUNTU || 'ubuntu-24.04-arm' }}
           RUNNER_MACOS: ${{ vars.QTCI_RUNNER_MACOS || 'macos-15' }}
+          RUNNER_IOS: ${{ vars.QTCI_RUNNER_IOS || vars.QTCI_RUNNER_MACOS || 'macos-15' }}
           RUNNER_ANDROID_ARM64_V8A: ubuntu-24.04
           RUNNER_ANDROID_X86_64: ubuntu-24.04
         run: |

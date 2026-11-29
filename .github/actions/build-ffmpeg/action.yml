@@ -9,7 +9,7 @@ inputs:
     description: Directory with state.json and deps.json of qtci.py plan.
     required: true
   toolchain:
-    description: msvc, mingw, android, gcc, or clang.
+    description: msvc, mingw, android, ios, gcc, or clang.
     required: true
   cache-key:
     description: The ffmpeg_key output of qtci.py plan.

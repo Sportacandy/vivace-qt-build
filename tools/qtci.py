@@ -807,9 +807,9 @@ def remaining_items(state: dict, pool: str | None = None) -> list[dict]:
 # --------------------------------------------------------------------------
 
 def ffmpeg_target(kit: dict) -> str:
-    """Return the build-ffmpeg.sh target of a kit: msvc, mingw, linux, macos, or android."""
-    if kit["toolchain"] == "android":
-        return "android"
+    """Return the build-ffmpeg.sh target of a kit: msvc, mingw, linux, macos, android, or ios."""
+    if kit["toolchain"] in ("android", "ios"):
+        return kit["toolchain"]
     if kit["host"] == "windows":
         return kit["toolchain"]
     return kit["host"]
@@ -907,6 +907,8 @@ def ffmpeg_recipe(cfg: dict, kit: dict, license: str = "lgpl") -> dict:
         recipe["ndk"] = cfg["toolchains"]["android_ndk"]
         recipe["android_abi"] = kit["android_abi"]
         recipe["android_api"] = tools["android_api"]
+    if target == "ios":
+        recipe["ios_min_version"] = tools["ios_min_version"]
     return recipe
 
 
@@ -989,6 +991,8 @@ def cmd_plan(args) -> None:
         repo = tools["android_openssl"]["repo"]
         deps["android_openssl"] = {"repo": repo,
                                    "sha": resolve_git_head(repo, tools["android_openssl"]["branch"])}
+    if kit.get("host_kit"):
+        # A cross kit (Android, iOS) builds against the Qt of another kit.
         deps["host_kit"] = kit["host_kit"]
     if kit["toolchain"] in ("mingw", "android"):
         deps["mingw"] = tools["mingw"]
@@ -1186,10 +1190,15 @@ FFMPEG_SOURCE_PARTS = (
 )
 
 
+# The FFmpeg targets that build no programs (configure --disable-programs):
+# their programs could not run on the build host.
+FFMPEG_NO_PROGRAMS = ("android", "ios")
+
+
 def ffmpeg_source_text(recipe: dict) -> str:
     license = recipe_license(recipe)
     if recipe.get("license") == "gpl":
-        what = "libraries" if recipe["target"] == "android" else "libraries and programs"
+        what = "libraries" if recipe["target"] in FFMPEG_NO_PROGRAMS else "libraries and programs"
         intro = [
             f"The FFmpeg {what} in this package are licensed under the",
             f"{license} (GNU General Public License). The whole package is",
@@ -1229,7 +1238,7 @@ def ffmpeg_source_text(recipe: dict) -> str:
             info = recipe[key]
             if key == "ffmpeg":
                 spdx = "GPL-3.0-or-later" if recipe.get("license") == "gpl" else "LGPL-2.1-or-later"
-                what = "shared libraries" if recipe["target"] == "android" else \
+                what = "shared libraries" if recipe["target"] in FFMPEG_NO_PROGRAMS else \
                     "shared libraries and programs"
                 title = f"FFmpeg ({spdx}), {what}"
             lines += [f"{title} {info['version']}", f"  {info['url']}",
@@ -1244,6 +1253,9 @@ def ffmpeg_source_text(recipe: dict) -> str:
         f"Target: {recipe['target']}",
         "FFmpeg configure options (ffmpeg-config.txt has the full configure line):",
     ]
+    if recipe["target"] == "ios":
+        lines += ["  (ffmpeg-config.txt is the device slice; ffmpeg-config-simulator.txt",
+                  "  is the Simulator slice)"]
     lines += [f"  {option}" for option in recipe["configure"]]
     return "\n".join(lines) + "\n"
 
@@ -1622,16 +1634,17 @@ def compiled_ffmpeg_sources(build: Path, src: Path) -> list[str]:
     return sorted(found)
 
 
-def write_ffmpeg_notices(build: Path, src: Path, out: Path) -> int:
+def write_ffmpeg_notices(builds: list[Path], src: Path, out: Path) -> int:
     """Collect the notices of the FFmpeg source files that the build used.
 
     Most FFmpeg files are LGPL, but some carry BSD, MIT, or ISC terms that
     ask for their notice in binary copies (for example the Speex decoder or
-    x86inc.asm).
+    x86inc.asm). builds has one FFmpeg build directory, or one per slice
+    (iOS: device and Simulator, which can compile different files).
     """
     notices = []
     found = []
-    compiled = compiled_ffmpeg_sources(build, src)
+    compiled = sorted({rel for build in builds for rel in compiled_ffmpeg_sources(build, src)})
     for rel in compiled:
         comment = comment_text(src / rel)
         if BINARY_NOTICE.search(comment):
@@ -1707,12 +1720,19 @@ def check_ffmpeg_programs(recipe: dict, out: Path, ff_run=None) -> None:
     """
     checks = recipe.get("checks")
     if not checks:
-        # Android has no programs (--disable-programs), so only the license
-        # gate ran. package-ffmpeg still needs the report of the checks.
+        # Android and iOS have no programs (--disable-programs), so only the
+        # license gate ran, and for iOS the XCFramework check of
+        # build-ffmpeg.sh. package-ffmpeg still needs the report of the checks.
+        extra = ""
+        if recipe["target"] == "ios":
+            extra = ("\nWhen build-ffmpeg.sh built this FFmpeg, it also checked each "
+                     "XCFramework: the slices ios-arm64 and ios-x86_64-simulator, their "
+                     "architectures and platforms (lipo, vtool), and their install names "
+                     "(otool).\n")
         (out / FFMPEG_CHECKS).write_text(
             f"FFmpeg checks for {recipe['target']}: PASSED\n\n"
-            "This FFmpeg has no programs, so only the license gate ran: "
-            f"config.h reports \"{recipe_license(recipe)}\".\n", encoding="utf-8")
+            "This FFmpeg has no programs, so this report has only the license gate: "
+            f"config.h reports \"{recipe_license(recipe)}\".\n" + extra, encoding="utf-8")
         return
     ffmpeg = out / "bin" / ("ffmpeg.exe" if IS_WINDOWS else "ffmpeg")
     if not ffmpeg.is_file():
@@ -1887,6 +1907,8 @@ def cmd_build_ffmpeg(args) -> None:
         "FF_JOBS": str(os.cpu_count() or 4),
         "TOOLS_BIN": path(bindir),
     })
+    if target == "ios":
+        env["FF_IOS_MIN"] = recipe["ios_min_version"]
     for key, _title, var in FFMPEG_SOURCE_PARTS:
         if key in sources:
             env[var] = path(sources[key])
@@ -1914,7 +1936,11 @@ def cmd_build_ffmpeg(args) -> None:
 
     check_ffmpeg_license(out, recipe_license(recipe))
     copy_ffmpeg_licenses(recipe, sources, out)
-    count = write_ffmpeg_notices(work / "build" / "ffmpeg-build", sources["ffmpeg"], out)
+    # build-ffmpeg.sh builds FFmpeg in build/ffmpeg-build, or, for iOS, once
+    # per slice in build/<slice>/ffmpeg-build.
+    builds = [work / "build" / "ffmpeg-build"] + sorted((work / "build").glob("*/ffmpeg-build"))
+    count = write_ffmpeg_notices([b for b in builds if b.is_dir()] or builds[:1],
+                                 sources["ffmpeg"], out)
     log(f"{count} compiled FFmpeg files carry notices; {out / FFMPEG_NOTICES} has them")
     (out / FFMPEG_SOURCE).write_text(ffmpeg_source_text(recipe), encoding="utf-8")
     check_ffmpeg_programs(recipe, out)
@@ -2141,9 +2167,13 @@ def toolchain_id(kit: dict, env: dict) -> str:
                              text=True, timeout=60).stdout
         ident = out.splitlines()[0] if out else f"{compiler} unknown"
         if sys.platform == "darwin":
-            sdk = subprocess.run(["xcrun", "--show-sdk-version"], env=env,
-                                 capture_output=True, text=True, timeout=60).stdout
-            ident += f" sdk {sdk.strip()}"
+            # iOS builds against the device and Simulator SDKs, not the macOS SDK.
+            sdks = ["iphoneos", "iphonesimulator"] if kit["toolchain"] == "ios" else [None]
+            for name in sdks:
+                cmd = ["xcrun"] + (["--sdk", name] if name else []) + ["--show-sdk-version"]
+                sdk = subprocess.run(cmd, env=env, capture_output=True, text=True,
+                                     timeout=60).stdout
+                ident += f" {name or 'sdk'} {sdk.strip()}"
     except (OSError, subprocess.SubprocessError):
         return f"{compiler} unknown"
     return ident
@@ -2153,7 +2183,7 @@ HOST_ID_FILE = ".qtci-host-id"
 
 
 def host_qt_id() -> str:
-    """Return the identity of the host Qt (Android kits), written by 'restore'."""
+    """Return the identity of the host Qt (Android and iOS kits), written by 'restore'."""
     host = os.environ.get("QTCI_HOST_QT")
     if not host:
         return ""

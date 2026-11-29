@@ -28,7 +28,8 @@ HEAD = r'''# Builds one Qt kit. Called by build.yml.
 # newest state to the next job. A failed upload loses only the work of that
 # attempt, never a state that an earlier job or attempt saved. package
 # publishes the final state as host-qt-<qt_version>-<kit> for kits that are a
-# host Qt (the Android kits use host-qt-<qt_version>-mingw1310_64). publish
+# host Qt (the Android kits use host-qt-<qt_version>-mingw1310_64, the iOS kit
+# host-qt-<qt_version>-macos). publish
 # then deletes the per-job artifacts.
 #
 # If webengine_runner is set, the stage jobs leave out QtWebEngine and the
@@ -81,7 +82,7 @@ on:
         type: string
         default: ""
       host_run_id:
-        description: Run that has the host Qt artifact (Android kits). Empty means this run.
+        description: Run that has the host Qt artifact (Android and iOS kits). Empty means this run.
         type: string
         default: ""
 

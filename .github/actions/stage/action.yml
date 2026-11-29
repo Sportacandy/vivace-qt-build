@@ -11,14 +11,14 @@ inputs:
     description: windows, linux or macos.
     required: true
   toolchain:
-    description: msvc, mingw, android, gcc or clang.
+    description: msvc, mingw, android, ios, gcc or clang.
     required: true
   webengine:
     description: "true if QtWebEngine is built."
     required: false
     default: "false"
   host-kit:
-    description: Kit that provides the host Qt (Android kits only).
+    description: Kit that provides the host Qt (Android and iOS kits only). Empty means no host Qt.
     required: false
     default: ""
   host-run-id:

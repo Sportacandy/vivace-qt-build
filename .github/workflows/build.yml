@@ -7,7 +7,8 @@
 #   QTCI_RUNNER_LINUX      runner for gcc_64 (x64; gcc_arm64 and
 #                          gcc_arm64_ubuntu have only QTCI_RUNNER_GCC_ARM64 and
 #                          QTCI_RUNNER_GCC_ARM64_UBUNTU, default ubuntu-24.04-arm)
-#   QTCI_RUNNER_MACOS      runner for macos
+#   QTCI_RUNNER_MACOS      runner for macos, and for ios if QTCI_RUNNER_IOS is
+#                          not set (default macos-15)
 #   QTCI_STAGE_MINUTES     timeout of each stage job (default 350; at most 360 on
 #                          GitHub-hosted runners, up to 7200 on self-hosted runners)
 #   QTCI_RUNNER_WEBENGINE_<KIT>
@@ -32,7 +33,7 @@ on:
         default: "6.12.0"
         required: true
       kits:
-        description: 'Comma-separated kits without spaces, or "all": msvc2022_64,mingw1310_64,android_arm64_v8a,android_x86_64,gcc_64,gcc_arm64,gcc_arm64_ubuntu,macos'
+        description: 'Comma-separated kits without spaces, or "all": msvc2022_64,mingw1310_64,android_arm64_v8a,android_x86_64,gcc_64,gcc_arm64,gcc_arm64_ubuntu,macos,ios'
         default: all
         required: true
       docs:
@@ -51,7 +52,7 @@ on:
         description: Upload the archives to this GitHub release (created if missing). Empty means artifacts only.
         default: ""
       host_run_id:
-        description: For Android kits, the run that built mingw1310_64. Empty means this run.
+        description: For Android kits, the run that built mingw1310_64; for ios, the run that built macos. Empty means this run.
         default: ""
 
 permissions:
@@ -61,7 +62,7 @@ permissions:
 
 jobs:
   # Stops the run before any build starts when the kit selection is wrong,
-  # for example an unknown kit or Android kits without a host Qt. Every kit
+  # for example an unknown kit or a cross kit without a host Qt. Every kit
   # job needs this job.
   check-inputs:
     runs-on: ubuntu-24.04
@@ -96,7 +97,7 @@ jobs:
             echo "::error::kits must be all, or kit names separated by commas, without spaces."
             exit 1
           fi
-          known=" msvc2022_64 mingw1310_64 android_arm64_v8a android_x86_64 gcc_64 gcc_arm64 gcc_arm64_ubuntu macos "
+          known=" msvc2022_64 mingw1310_64 android_arm64_v8a android_x86_64 gcc_64 gcc_arm64 gcc_arm64_ubuntu macos ios "
           if [ "$KITS" != all ]; then
             IFS=, read -ra selected <<< "$KITS"
             for kit in "${selected[@]}"; do
@@ -124,24 +125,35 @@ jobs:
             exit 1
           fi
           kits=",$KITS,"
-          android=false
-          if [ "$KITS" = all ] || [[ "$kits" == *,android_* ]]; then android=true; fi
-          mingw=false
-          if [ "$KITS" = all ] || [[ "$kits" == *,mingw1310_64,* ]]; then mingw=true; fi
-          if [ "$android" = true ] && [ "$mingw" = false ] && [ -z "$HOST_RUN_ID" ]; then
-            echo "::error::Android kits need the mingw1310_64 host Qt. Add mingw1310_64 to kits, or set host_run_id to a run that built it."
-            exit 1
+          # Each cross kit builds with the Qt of its host kit (host_kit in
+          # versions/<qt_version>.json): the Android kits with mingw1310_64,
+          # the iOS kit with macos. Each entry is "<host kit>:<message>".
+          hosts=()
+          if [ "$KITS" = all ] || [[ "$kits" == *,android_* ]]; then
+            hosts+=("mingw1310_64:Android kits need")
           fi
-          if [ "$android" = true ] && [ "$mingw" = true ] && [ -n "$HOST_RUN_ID" ]; then
-            echo "::error::Set host_run_id only when kits does not contain mingw1310_64. Otherwise the Android kits would use the host Qt of the other run."
-            exit 1
+          if [ "$KITS" = all ] || [[ "$kits" == *,ios,* ]]; then
+            hosts+=("macos:The ios kit needs")
           fi
-          # The Android kits run the host tools (moc, rcc) of that run and
+          for entry in ${hosts[@]+"${hosts[@]}"}; do
+            host=${entry%%:*}
+            if [ "$KITS" = all ] || [[ "$kits" == *",$host,"* ]]; then
+              if [ -n "$HOST_RUN_ID" ]; then
+                echo "::error::Set host_run_id only when kits does not contain $host. Otherwise the kits that use $host as their host Qt would use the one of the other run."
+                exit 1
+              fi
+            elif [ -z "$HOST_RUN_ID" ]; then
+              echo "::error::${entry#*:} the $host host Qt. Add $host to kits, or set host_run_id to a run that built it."
+              exit 1
+            fi
+          done
+          # The cross kits run the host tools (moc, rcc) of that run and
           # publish the result. Accept only a run of this workflow that a
           # maintainer started in this repository: a pull request run can
           # upload an artifact with any name. Check now that the host Qt of
-          # this Qt version is there, before prepare builds FFmpeg for Android.
-          if [ "$android" = true ] && [ -n "$HOST_RUN_ID" ]; then
+          # this Qt version is there, before prepare builds FFmpeg for a
+          # cross kit.
+          if [ "${#hosts[@]}" -gt 0 ] && [ -n "$HOST_RUN_ID" ]; then
             if ! run_info=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$HOST_RUN_ID" \
                               --jq '[.path, .event, .head_repository.full_name] | @tsv'); then
               echo "::error::Cannot read run $HOST_RUN_ID of this repository."
@@ -153,22 +165,25 @@ jobs:
               echo "::error::Run $HOST_RUN_ID is not a build.yml run started from the Actions tab of this repository (it is a $run_event run of $run_path in $run_repo)."
               exit 1
             fi
-            host_artifact="host-qt-$QT_VERSION-mingw1310_64"
-            if ! count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$HOST_RUN_ID/artifacts?name=$host_artifact" \
-                           --jq '[.artifacts[] | select(.expired | not)] | length'); then
-              echo "::error::Cannot read the artifacts of run $HOST_RUN_ID of this repository."
-              exit 1
-            fi
-            if [ "$count" -lt 1 ]; then
-              echo "::error::Run $HOST_RUN_ID has no $host_artifact artifact. It expires after 7 days, and the run must have built mingw1310_64 of Qt $QT_VERSION. Build mingw1310_64 again."
-              exit 1
-            fi
+            for entry in "${hosts[@]}"; do
+              host=${entry%%:*}
+              host_artifact="host-qt-$QT_VERSION-$host"
+              if ! count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$HOST_RUN_ID/artifacts?name=$host_artifact" \
+                             --jq '[.artifacts[] | select(.expired | not)] | length'); then
+                echo "::error::Cannot read the artifacts of run $HOST_RUN_ID of this repository."
+                exit 1
+              fi
+              if [ "$count" -lt 1 ]; then
+                echo "::error::Run $HOST_RUN_ID has no $host_artifact artifact. It expires after 7 days, and the run must have built $host of Qt $QT_VERSION. Build $host again."
+                exit 1
+              fi
+            done
           fi
           # The plan of each kit, with the runner variables of this run: an
           # item that cannot fit in a stage job stops the run here, before
           # any kit starts to build. No network access.
           if [ "$KITS" = all ]; then
-            selected=(msvc2022_64 mingw1310_64 android_arm64_v8a android_x86_64 gcc_64 gcc_arm64 gcc_arm64_ubuntu macos)
+            selected=(msvc2022_64 mingw1310_64 android_arm64_v8a android_x86_64 gcc_64 gcc_arm64 gcc_arm64_ubuntu macos ios)
           fi
           for kit in "${selected[@]}"; do
             args=(--qt-version "$QT_VERSION" --kit "$kit" --docs "$DOCS" --skip "$SKIP"
@@ -359,3 +374,26 @@ jobs:
       webengine_minutes: ${{ fromJSON(vars.QTCI_WEBENGINE_MINUTES || '1380') }}
       skip_modules: ${{ inputs.skip_modules }}
       release_tag: ${{ inputs.release_tag }}
+
+  # The iOS kit uses the macos kit as the host Qt. It waits for macos in this
+  # run, or uses the one from host_run_id.
+  ios:
+    needs: [check-inputs, macos]
+    if: >-
+      !cancelled()
+      && needs.check-inputs.result == 'success'
+      && (needs.macos.result == 'success' || inputs.host_run_id != '')
+      && (inputs.kits == 'all' || contains(format(',{0},', inputs.kits), ',ios,'))
+    uses: ./.github/workflows/kit.yml
+    concurrency:
+      group: qtci-ios
+      cancel-in-progress: false
+    with:
+      kit: ios
+      qt_version: ${{ inputs.qt_version }}
+      runner: ${{ vars.QTCI_RUNNER_IOS || vars.QTCI_RUNNER_MACOS || 'macos-15' }}
+      stage_minutes: ${{ fromJSON(vars.QTCI_STAGE_MINUTES || '350') }}
+      docs: ${{ inputs.docs }}
+      skip_modules: ${{ inputs.skip_modules }}
+      release_tag: ${{ inputs.release_tag }}
+      host_run_id: ${{ inputs.host_run_id }}
