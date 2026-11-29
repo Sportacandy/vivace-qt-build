@@ -130,7 +130,7 @@ Each patch file starts with a description of the problem and the change.
 |-------|--------|
 | `qtmultimedia-av1-hwaccel-disable.patch` | Uses only the `libdav1d` software decoder for AV1, because AV1 hardware decoding can hang. |
 | `qtmultimedia-deinterlace.patch` | Adds Yadif and Bwdif deinterlacing with an FFmpeg `avfilter` graph, and adds `avfilter` to the frameworks of `qt_add_ios_ffmpeg_libraries()`. |
-| `qtmultimedia-subtitle-bitmap.patch` | Fixes a crash on bitmap subtitles (DVD, PGS, DVB) and adds bitmap subtitle display. |
+| `qtmultimedia-subtitle-bitmap.patch` | Fixes a crash on bitmap subtitles (DVD, PGS, DVB) and adds bitmap subtitle display. Removes ASS override tags, for example `{\pos(270,449)}`, from text subtitles such as ARIB captions. |
 | `qtmultimedia-wsola-pitch-compensation.patch` | Uses WSOLA (SoundTouch) for pitch compensation above 1x playback speed. |
 
 One patch in [`patches/6.12.0/qtwebengine/`](patches/6.12.0/qtwebengine/) fixes

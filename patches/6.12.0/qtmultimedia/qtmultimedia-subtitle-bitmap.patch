@@ -13,10 +13,35 @@ Applies to:  src/plugins/multimedia/ffmpeg/playbackengine/qffmpegframe_p.h,
              src/multimedia/video/qvideosink.h,
              src/multimedia/video/qvideosink.cpp,
              src/multimediaquick/qsgvideonode_p.h,
-             src/multimediaquick/qsgvideonode_p.cpp
+             src/multimediaquick/qsgvideonode_p.cpp,
+             src/plugins/multimedia/ffmpeg/playbackengine/qffmpegcodeccontext.cpp,
+             src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder_p.h,
+             tests/auto/unit/plugins/multimedia/ffmpeg/qffmpegsubtitledecoder/
+               tst_qffmpegsubtitledecoder.cpp
+
+ASS override blocks in subtitle text (2026-11-29):
+- Problem: some subtitle decoders give each event as an ASS Dialogue
+  line. The text part of the line can contain override blocks, for
+  example `{\an7}{\pos(270,449)}{\fsp4}` in the ARIB captions of Japanese
+  broadcasts (decoder libaribcaption). Qt shows subtitles as plain text,
+  so the blocks appeared on screen before each caption.
+- qffmpegstreamdecoder.cpp: extractSubtitleText() sends the text part
+  of an ASS event to the new function stripAssOverrides(). The function
+  removes each `{...}` block. It changes `\N` and `\n` to a line break,
+  `\h` to a no-break space, and `\{` and `\}` to a brace. A `{` without
+  a later `}` stays as text. The caption loses the position, color, and
+  size from the blocks.
+- qffmpegcodeccontext.cpp: the libaribcaption decoder gets the option
+  `ignore_ruby`. This decoder gives ruby (small reading aids above kanji)
+  as separate events. As plain text, each ruby showed as an extra line.
+- tst_qffmpegsubtitledecoder.cpp: four new test cases.
+- Verified: the unit test passes (13 cases), built with MSVC against the
+  Qt 6.12.0 kit. A test program decoded the 33 ARIB caption events of a
+  100-second recording with FFmpeg 7.1.5. All 33 events show clean text,
+  and the events with two lines show both lines.
 
 Port to v6.12.0 (2026-10-24):
-- qffmpegcodeccontext.cpp is no longer in this patch. v6.12.0 sets
+- The v6.11.1 change to qffmpegcodeccontext.cpp is not in this patch. v6.12.0 sets
   AVCodecContext::pkt_timebase for all streams. That includes the
   subtitle-only fix that the v6.11.1 version of this patch made.
 - v6.12.0 moves the subtitle text join into two new helpers,
@@ -1121,6 +1146,25 @@ index a0033db49..7db9bad3c 100644
  };
  
  QT_END_NAMESPACE
+diff --git a/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegcodeccontext.cpp b/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegcodeccontext.cpp
+index 759f546b7..7f29cc31e 100644
+--- a/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegcodeccontext.cpp
++++ b/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegcodeccontext.cpp
+@@ -128,6 +128,14 @@ q23::expected<CodecContext, QString> CodecContext::create(AVStream *stream,
+     av_dict_set(opts, "threads", "auto", 0);
+     applyExperimentalCodecOptions(*decoder, opts);
+ 
++    // VIVACE FIX: the libaribcaption decoder (ARIB captions of Japanese
++    // broadcasts) gives ruby (small reading aids above kanji) as separate
++    // ASS events. Qt shows subtitles as plain text, so each ruby would
++    // appear as an extra line between the caption lines. Plain text can't
++    // show ruby above its kanji, so don't decode it.
++    if (decoder->name() == "libaribcaption"_L1)
++        av_dict_set(opts, "ignore_ruby", "1", 0);
++
+     ret = avcodec_open2(context.get(), decoder->get(), opts);
+ 
+     if (ret < 0)
 diff --git a/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegcodeccontext_p.h b/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegcodeccontext_p.h
 index 7dd45f650..4817e93e3 100644
 --- a/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegcodeccontext_p.h
@@ -1206,7 +1250,7 @@ index d2c7e01be..2e3857d5e 100644
      const LoopOffset &loopOffset() const { return data().loopOffset; };
      TrackPosition absolutePts() const
 diff --git a/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder.cpp b/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder.cpp
-index 554b73718..ac4ae74b0 100644
+index 554b73718..ae98395d8 100644
 --- a/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder.cpp
 +++ b/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder.cpp
 @@ -4,10 +4,14 @@
@@ -1297,7 +1341,7 @@ index 554b73718..ac4ae74b0 100644
  StreamDecoder::StreamDecoder(const PlaybackEngineObjectID &id, const CodecContext &codecContext,
                               TrackPosition absSeekPos)
      : PlaybackEngineObject(id),
-@@ -224,26 +294,206 @@ void StreamDecoder::decodeSubtitle(const Packet &packet)
+@@ -224,26 +294,253 @@ void StreamDecoder::decodeSubtitle(const Packet &packet)
      // apparently the timestamps in the AVSubtitle structure are not always filled in
      // if they are missing, use the packets pts and duration values instead
      TrackPosition start = 0, end = 0;
@@ -1488,9 +1532,6 @@ index 554b73718..ac4ae74b0 100644
 +    }
  
 -    onFrameFound({ m_sessionCtx.offset, text, start, end - start, id() });
--
--    // TODO: maybe optimize
--    onFrameFound({ m_sessionCtx.offset, QString(), end, TrackDuration(0), id() });
 +    onFrameFound({ m_sessionCtx.offset, text, start, end - start, id(), image, imageRect,
 +                   imageCodedSize });
 +
@@ -1507,10 +1548,59 @@ index 554b73718..ac4ae74b0 100644
 +        // TODO: maybe optimize
 +        onFrameFound({ m_sessionCtx.offset, QString(), end, TrackDuration(0), id() });
 +    }
++}
+ 
+-    // TODO: maybe optimize
+-    onFrameFound({ m_sessionCtx.offset, QString(), end, TrackDuration(0), id() });
++// VIVACE FIX: the text part of an ASS event can contain override blocks,
++// for example "{\an7}{\pos(270,449)}{\fsp4}" in ARIB captions (the
++// libaribcaption decoder) or "{\i1}" from the SubRip decoder. Qt shows the
++// text as plain text, so the blocks appeared on screen before the caption.
++// This removes them and converts the ASS escapes:
++// - "{...}": removed. A "{" without a later "}" stays as text, as in libass.
++// - "\{" and "\}": a literal brace. FFmpeg writes a "{" of the original
++//   text as "\{{}", so this gives back the "{".
++// - "\N", "\n": a line break. "\h": a no-break space.
++// - Any other "\": stays as text.
++// Position, color, and size from the override blocks are lost.
++QString stripAssOverrides(const QString &assText)
++{
++    QString result;
++    result.reserve(assText.size());
++    const qsizetype size = assText.size();
++    for (qsizetype i = 0; i < size; ++i) {
++        const QChar c = assText.at(i);
++        if (c == u'{') {
++            const qsizetype close = assText.indexOf(u'}', i + 1);
++            if (close >= 0) {
++                i = close;
++                continue;
++            }
++        } else if (c == u'\\' && i + 1 < size) {
++            const QChar next = assText.at(i + 1);
++            if (next == u'N' || next == u'n') {
++                result += u'\n';
++                ++i;
++                continue;
++            }
++            if (next == u'h') {
++                result += QChar(0x00A0);
++                ++i;
++                continue;
++            }
++            if (next == u'{' || next == u'}') {
++                result += next;
++                ++i;
++                continue;
++            }
++        }
++        result += c;
++    }
++    return result;
  }
  
  static QString extractSubtitleText(const AVSubtitleRect &r)
-@@ -251,6 +501,12 @@ static QString extractSubtitleText(const AVSubtitleRect &r)
+@@ -251,6 +548,12 @@ static QString extractSubtitleText(const AVSubtitleRect &r)
      if (r.text)
          return QString::fromUtf8(r.text);
  
@@ -1523,7 +1613,14 @@ index 554b73718..ac4ae74b0 100644
      const char *ass = r.ass;
      int nCommas = 0;
      while (*ass) {
-@@ -266,10 +522,19 @@ static QString extractSubtitleText(const AVSubtitleRect &r)
+@@ -260,16 +563,25 @@ static QString extractSubtitleText(const AVSubtitleRect &r)
+             ++nCommas;
+         ++ass;
+     }
+-    return QString::fromUtf8(ass);
++    return stripAssOverrides(QString::fromUtf8(ass));
+ }
+ 
  QString subtitleTextFromAVSubtitle(const AVSubtitle &subtitle)
  {
      QString text;
@@ -1544,6 +1641,18 @@ index 554b73718..ac4ae74b0 100644
  
          text += extractSubtitleText(*r);
      }
+diff --git a/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder_p.h b/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder_p.h
+index 678b05285..34477151a 100644
+--- a/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder_p.h
++++ b/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder_p.h
+@@ -88,6 +88,7 @@ private:
+ };
+ 
+ QString subtitleTextFromAVSubtitle(const AVSubtitle &subtitle);
++QString stripAssOverrides(const QString &assText);
+ 
+ } // namespace QFFmpeg
+ 
 diff --git a/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegsubtitlerenderer.cpp b/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegsubtitlerenderer.cpp
 index 118503989..775dc25e7 100644
 --- a/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegsubtitlerenderer.cpp
@@ -1636,3 +1745,110 @@ index e61572276..773c681f3 100644
  
  private:
      QPointer<QVideoSink> m_sink;
+diff --git a/tests/auto/unit/plugins/multimedia/ffmpeg/qffmpegsubtitledecoder/tst_qffmpegsubtitledecoder.cpp b/tests/auto/unit/plugins/multimedia/ffmpeg/qffmpegsubtitledecoder/tst_qffmpegsubtitledecoder.cpp
+index d5a4990b5..96be22cdc 100644
+--- a/tests/auto/unit/plugins/multimedia/ffmpeg/qffmpegsubtitledecoder/tst_qffmpegsubtitledecoder.cpp
++++ b/tests/auto/unit/plugins/multimedia/ffmpeg/qffmpegsubtitledecoder/tst_qffmpegsubtitledecoder.cpp
+@@ -43,6 +43,10 @@ private slots:
+     void crlf_convertedToRealNewline();
+     void multipleRects_joinedWithNewline();
+     void trailingNewline_isChopped();
++    void assField_overrideBlocksRemoved();
++    void assField_escapesConverted();
++    void assField_unclosedBraceKeptAsText();
++    void assField_multipleRectsOverridesRemoved();
+ };
+ 
+ void tst_QFFmpegSubtitleDecoder::textField_plainUtf8_returnedVerbatim()
+@@ -186,6 +190,91 @@ void tst_QFFmpegSubtitleDecoder::trailingNewline_isChopped()
+     QCOMPARE(actual, QStringLiteral("Only line"));
+ }
+ 
++void tst_QFFmpegSubtitleDecoder::assField_overrideBlocksRemoved()
++{
++    // Arrange
++    // An ARIB caption event from the libaribcaption decoder.
++    std::vector<char> storage;
++    AVSubtitleRect rect = makeAssRect(
++            storage, "0,0,Default,,0,0,0,,{\\an7}{\\pos(270,449)}{\\fsp4}{\\3a&Hff&}Caption");
++    AVSubtitleRect *rects[1] = { &rect };
++
++    AVSubtitle subtitle;
++    memset(&subtitle, 0, sizeof(subtitle));
++    subtitle.num_rects = 1;
++    subtitle.rects = rects;
++
++    // Act
++    const QString actual = subtitleTextFromAVSubtitle(subtitle);
++
++    // Assert
++    QCOMPARE(actual, QStringLiteral("Caption"));
++}
++
++void tst_QFFmpegSubtitleDecoder::assField_escapesConverted()
++{
++    // Arrange
++    // "\{{}" is how FFmpeg writes a "{" of the original text.
++    std::vector<char> storage;
++    AVSubtitleRect rect =
++            makeAssRect(storage, "0,0,Default,,0,0,0,,{\\i1}A\\{{}B\\}{\\i0}\\NC\\hD");
++    AVSubtitleRect *rects[1] = { &rect };
++
++    AVSubtitle subtitle;
++    memset(&subtitle, 0, sizeof(subtitle));
++    subtitle.num_rects = 1;
++    subtitle.rects = rects;
++
++    // Act
++    const QString actual = subtitleTextFromAVSubtitle(subtitle);
++
++    // Assert
++    QCOMPARE(actual, QStringLiteral("A{B}\nC") + QChar(0x00A0) + QStringLiteral("D"));
++}
++
++void tst_QFFmpegSubtitleDecoder::assField_unclosedBraceKeptAsText()
++{
++    // Arrange
++    std::vector<char> storage;
++    AVSubtitleRect rect = makeAssRect(storage, "0,0,Default,,0,0,0,,A {B");
++    AVSubtitleRect *rects[1] = { &rect };
++
++    AVSubtitle subtitle;
++    memset(&subtitle, 0, sizeof(subtitle));
++    subtitle.num_rects = 1;
++    subtitle.rects = rects;
++
++    // Act
++    const QString actual = subtitleTextFromAVSubtitle(subtitle);
++
++    // Assert
++    QCOMPARE(actual, QStringLiteral("A {B"));
++}
++
++void tst_QFFmpegSubtitleDecoder::assField_multipleRectsOverridesRemoved()
++{
++    // Arrange
++    // Two caption lines of one ARIB event arrive as two rects.
++    std::vector<char> storage0;
++    std::vector<char> storage1;
++    AVSubtitleRect rect0 = makeAssRect(
++            storage0, "0,0,Default,,0,0,0,,{\\an7}{\\pos(310,389)}Line 1");
++    AVSubtitleRect rect1 = makeAssRect(
++            storage1, "1,0,Default,,0,0,0,,{\\an7}{\\pos(270,449)}Line 2");
++    AVSubtitleRect *rects[2] = { &rect0, &rect1 };
++
++    AVSubtitle subtitle;
++    memset(&subtitle, 0, sizeof(subtitle));
++    subtitle.num_rects = 2;
++    subtitle.rects = rects;
++
++    // Act
++    const QString actual = subtitleTextFromAVSubtitle(subtitle);
++
++    // Assert
++    QCOMPARE(actual, QStringLiteral("Line 1\nLine 2"));
++}
++
+ QTEST_MAIN(tst_QFFmpegSubtitleDecoder)
+ 
+ #include "tst_qffmpegsubtitledecoder.moc"
