@@ -2925,6 +2925,14 @@ def cmd_stage(args) -> None:
     state = load_state(state_dir)
     cfg = load_version(state["qt_version"])
     kit = cfg["kits"][state["kit"]]
+    if state.get("base") and kit.get("toolchain") == "android":
+        # The Android jars of a module build with Gradle. Without
+        # QT_ALLOW_DOWNLOAD, Qt runs Gradle offline, and the configure step
+        # stops if the Gradle cache has no Android Gradle plugin. A full
+        # build fills that cache in the same job when qtbase builds its jars
+        # (qtbase has QT_ALLOW_DOWNLOAD=ON). A patch build has no qtbase
+        # build, so let the module download what qtbase would have.
+        kit = dict(kit, cmake_args=kit.get("cmake_args", []) + ["-DQT_ALLOW_DOWNLOAD=ON"])
     check_runner_system(state["kit"], kit)
     prefix = kit_prefix(cfg, kit)
     deadline = float(args.deadline)
