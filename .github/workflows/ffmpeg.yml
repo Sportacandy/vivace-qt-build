@@ -171,8 +171,26 @@ jobs:
           echo "DEBIAN_FRONTEND=noninteractive" >> "$GITHUB_ENV"
           # sudo drops DEBIAN_FRONTEND, so set the debconf frontend as well.
           echo 'debconf debconf/frontend select Noninteractive' | debconf-set-selections
-          apt-get update -q
-          apt-get install -y -q --no-install-recommends sudo git ca-certificates curl xz-utils zstd
+          # apt has its own network timeouts, but an update stalled on a
+          # mirror for over two hours (run 46253002638). Limit each apt
+          # command with timeout, and try it up to three times.
+          apt_retry() {
+            local limit=$1; shift
+            local attempt
+            for attempt in 1 2 3; do
+              if timeout --kill-after=60s "$limit" apt-get -o Acquire::Retries=3 "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                echo "apt-get $1 failed or ran longer than $limit (attempt $attempt); retrying in $((attempt * 30)) s"
+                sleep $((attempt * 30))
+              fi
+            done
+            echo "::error::apt-get $1 failed three times. Re-run the job."
+            return 1
+          }
+          apt_retry 10m update -q
+          apt_retry 10m install -y -q --no-install-recommends sudo git ca-certificates curl xz-utils zstd
           curl -fsSL --retry 3 -o /tmp/python.tar.gz "$PYTHON_URL"
           echo "$PYTHON_SHA256  /tmp/python.tar.gz" | sha256sum -c -
           mkdir -p /opt/python3.12
