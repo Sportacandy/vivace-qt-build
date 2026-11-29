@@ -603,7 +603,8 @@ kit, because no local script exists for iOS:
   documentation: qtbase then builds each file for arm64 (the device) and
   x86_64 (the iOS Simulator). On a Mac with Apple silicon, the Simulator
   runs the x86_64 code with Rosetta. The Qt CI builds each SDK separately
-  instead, so the first `ios` build is the first test of this mode.
+  instead. One `ios` build without docs used this mode, and no app has
+  tested its result yet.
 - Qt for iOS is static: the kit has static libraries and static plugins.
 - The kit has no Qt WebEngine. Qt WebView uses the web view of iOS.
 - Qt Multimedia installs the FFmpeg XCFrameworks in `lib/ffmpeg/`. An app
@@ -1130,8 +1131,8 @@ GPL FFmpeg:
 
 iOS kit:
 
-- Nobody has built the `ios` kit yet, and no app has used it on a device or
-  in the Simulator.
+- The `ios` kit was built once, without docs. No app has used it on a
+  device or in the Simulator yet.
 - Qt for iOS is static, so Qt Multimedia records the `FFMPEG_DIR` of the
   build, a directory of the runner. No app has shown yet whether its
   configure step needs FFmpeg again. If it does, extract
@@ -1149,15 +1150,17 @@ iOS kit:
   iOS FFmpeg of Qt.
 - The iOS FFmpeg frameworks use the bundle identifiers of the iOS FFmpeg of
   Qt (`io.qt.ffmpegkit.<library>`), so an app cannot embed both.
-- With docs, the estimate for `ios` is about 41 hours on a 4-core runner,
-  because Qt builds every file for two architectures. The `macos-15` runner
-  has 3 cores, so the build can take about 55 hours. The 12 stage jobs have
-  64 hours in total (320 minutes each). The install of the host Qt and the
-  restore of the prefix also use that time, so the builds get less. So an
-  `ios` build with docs can end with items left after `s12`. Then select
-  **Re-run failed jobs** to continue, and repeat it if `s12` stops again.
-  Or set `docs` to `off`. The plan checks only that each item fits in a
-  stage, not the total.
+- The time of an `ios` build with docs is unknown, because no such build
+  ran yet. Without docs, the build took about 2 hours of build time on the
+  3-core `macos-15` runner, and all items fit in `s1`. That is about 1.5
+  times the time of the `macos` build without docs in the same run. So the
+  `estimate_factor` of `ios` is 2.5, about 1.5 times the factor of `macos`
+  (1.6). The estimates of both kits stay much longer than the measured
+  times, so the plan summary gives many estimated hours for `ios`. An
+  estimate that fits in a stage only makes the stage stop early, and the
+  next stage continues. The plan checks only that each item fits in a
+  stage, not the total. If a build with docs ends with items left after
+  `s12`, select **Re-run failed jobs** to continue.
 - Each `ios` stage job installs the whole `macos` prefix as the host Qt, and
   the macOS jobs free no disk space first. If a stage stops because the disk
   is full, set `QTCI_RUNNER_IOS` to a runner with a larger disk.

@@ -1993,7 +1993,7 @@
       },
       "docs": true,
       "copy_example_sources": false,
-      "estimate_factor": 3.0,
+      "estimate_factor": 2.5,
       "_module_installs": "Qt Multimedia installs the FFmpeg XCFrameworks in lib/ffmpeg (QT_DEPLOY_FFMPEG). qt_add_ios_ffmpeg_libraries embeds them in an app; the deinterlace patch adds libavfilter to its list.",
       "module_installs": {
         "qtmultimedia": [
