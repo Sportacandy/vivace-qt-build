@@ -198,7 +198,25 @@ runs:
             libopus-dev libvpx-dev libwebp-dev liblcms2-dev libevent-dev libre2-dev libkrb5-dev
           )
         fi
-        sudo apt-get update -q
+        # apt has its own network timeouts, but an update stalled on a
+        # mirror for over two hours (run 46253002638). Limit each apt command
+        # with timeout, and try it up to three times.
+        apt_retry() {
+          local limit=$1; shift
+          local attempt
+          for attempt in 1 2 3; do
+            if sudo timeout --kill-after=60s "$limit" apt-get -o Acquire::Retries=3 "$@"; then
+              return 0
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "apt-get $1 failed or ran longer than $limit (attempt $attempt); retrying in $((attempt * 30)) s"
+              sleep $((attempt * 30))
+            fi
+          done
+          echo "::error::apt-get $1 failed three times. Re-run the job."
+          return 1
+        }
+        apt_retry 10m update -q
         if [ "$RUNNER_KIND" != github-hosted ]; then
           # A self-hosted machine keeps its installed packages. A new package
           # can need a newer version of an installed one, or the removal of a
@@ -218,7 +236,7 @@ runs:
           fi
         fi
         # --no-remove: apt-get stops instead of removing an installed package.
-        sudo apt-get install -y -q --no-install-recommends --no-upgrade --no-remove "${packages[@]}"
+        apt_retry 30m install -y -q --no-install-recommends --no-upgrade --no-remove "${packages[@]}"
         if [ "$WEBENGINE" = true ]; then
           python3 -c "import html5lib" 2> /dev/null || python3 -m pip install --quiet html5lib
         fi
