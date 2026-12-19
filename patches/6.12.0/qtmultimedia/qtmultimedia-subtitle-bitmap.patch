@@ -19,6 +19,40 @@ Applies to:  src/plugins/multimedia/ffmpeg/playbackengine/qffmpegframe_p.h,
              tests/auto/unit/plugins/multimedia/ffmpeg/qffmpegsubtitledecoder/
                tst_qffmpegsubtitledecoder.cpp
 
+ARIB captions as bitmaps (2026-12-19):
+- Problem: the ARIB captions of Japanese broadcasts have a position, a
+  color, and ruby (small reading aids above kanji). The libaribcaption
+  decoder gave them as ASS text, and stripAssOverrides() removed the
+  tags. The captions showed as plain white text at the bottom of the
+  video.
+- qffmpegcodeccontext.cpp: the libaribcaption decoder gets the options
+  `sub_type=bitmap` and `canvas_size=1920x1080` in place of
+  `ignore_ruby`. The decoder draws each caption region (each line and
+  each ruby) as a paletted image on a 1920x1080 canvas. It sets the
+  codec context's width and height to the canvas size.
+- qffmpegstreamdecoder.cpp: the new function bitmapSubtitleImage()
+  converts all bitmap rects of an event into one image that covers their
+  union. Before, decodeSubtitle() used only the first bitmap rect. A DVD
+  or PGS event with one rect gives the same image as before. ARIB images
+  skip the edge smoothing, because libaribcaption draws anti-aliased
+  text.
+- qffmpegstreamdecoder_p.h: declares bitmapSubtitleImage() for the unit
+  test.
+- tst_qffmpegsubtitledecoder.cpp: four new test cases.
+- The section "ASS override blocks in subtitle text" below still applies
+  to other decoders that give ASS text, for example SubRip. This section
+  replaces its `ignore_ruby` change.
+- Verified: the unit test passes (17 cases), built with MSVC against the
+  Qt 6.12.0 kit and FFmpeg 7.1.5. A test program played a 100-second
+  ARIB recording with the rebuilt plugin. Nine caption events arrived as
+  images on the 1920x1080 canvas, with their broadcast positions and
+  colors. An event with two lines, or with two speakers, arrived as one
+  image. With the plugin of the current kit, the same program received
+  no caption images. An MP4 with a dvd_subtitle track gave the same
+  images with both plugins.
+- Limit: the Android and iOS kits have no libaribcaption, so these
+  platforms show no ARIB captions.
+
 ASS override blocks in subtitle text (2026-11-29):
 - Problem: some subtitle decoders give each event as an ASS Dialogue
   line. The text part of the line can contain override blocks, for
@@ -1147,20 +1181,27 @@ index a0033db49..7db9bad3c 100644
  
  QT_END_NAMESPACE
 diff --git a/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegcodeccontext.cpp b/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegcodeccontext.cpp
-index 759f546b7..7f29cc31e 100644
+index 759f546b7..1bfe8388c 100644
 --- a/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegcodeccontext.cpp
 +++ b/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegcodeccontext.cpp
-@@ -128,6 +128,14 @@ q23::expected<CodecContext, QString> CodecContext::create(AVStream *stream,
+@@ -128,6 +128,21 @@ q23::expected<CodecContext, QString> CodecContext::create(AVStream *stream,
      av_dict_set(opts, "threads", "auto", 0);
      applyExperimentalCodecOptions(*decoder, opts);
  
 +    // VIVACE FIX: the libaribcaption decoder (ARIB captions of Japanese
-+    // broadcasts) gives ruby (small reading aids above kanji) as separate
-+    // ASS events. Qt shows subtitles as plain text, so each ruby would
-+    // appear as an extra line between the caption lines. Plain text can't
-+    // show ruby above its kanji, so don't decode it.
-+    if (decoder->name() == "libaribcaption"_L1)
-+        av_dict_set(opts, "ignore_ruby", "1", 0);
++    // broadcasts) gives ASS text by default, and Qt shows subtitles as plain
++    // text, so the position, the color, and the ruby (small reading aids
++    // above kanji) of each caption were lost. Bitmap mode makes the decoder
++    // draw each caption region as an image, the way a TV receiver shows it.
++    // The images reach the screen through the bitmap path of
++    // decodeSubtitle(), like DVD and PGS subtitles. The canvas is the
++    // 16:9 frame that ARIB captions are laid out on; the decoder sets the
++    // codec context's width and height to it, and decodeSubtitle() uses
++    // that size to scale the images onto the video.
++    if (decoder->name() == "libaribcaption"_L1) {
++        av_dict_set(opts, "sub_type", "bitmap", 0);
++        av_dict_set(opts, "canvas_size", "1920x1080", 0);
++    }
 +
      ret = avcodec_open2(context.get(), decoder->get(), opts);
  
@@ -1250,7 +1291,7 @@ index d2c7e01be..2e3857d5e 100644
      const LoopOffset &loopOffset() const { return data().loopOffset; };
      TrackPosition absolutePts() const
 diff --git a/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder.cpp b/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder.cpp
-index 554b73718..ae98395d8 100644
+index 554b73718..0ecc64677 100644
 --- a/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder.cpp
 +++ b/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder.cpp
 @@ -4,10 +4,14 @@
@@ -1341,7 +1382,7 @@ index 554b73718..ae98395d8 100644
  StreamDecoder::StreamDecoder(const PlaybackEngineObjectID &id, const CodecContext &codecContext,
                               TrackPosition absSeekPos)
      : PlaybackEngineObject(id),
-@@ -224,26 +294,253 @@ void StreamDecoder::decodeSubtitle(const Packet &packet)
+@@ -224,26 +294,287 @@ void StreamDecoder::decodeSubtitle(const Packet &packet)
      // apparently the timestamps in the AVSubtitle structure are not always filled in
      // if they are missing, use the packets pts and duration values instead
      TrackPosition start = 0, end = 0;
@@ -1489,49 +1530,28 @@ index 554b73718..ae98395d8 100644
 +        end = start + TrackDuration(1);
      //        qCDebug(qLcDecoder) << "    got subtitle (" << start << "--" << end << "):";
      QString text = subtitleTextFromAVSubtitle(subtitle);
-+    QImage image;
 +    QRect imageRect;
++    QImage image = bitmapSubtitleImage(subtitle, &imageRect);
 +    QSize imageCodedSize;
-+    for (const AVSubtitleRect *r : QSpan(subtitle.rects, subtitle.num_rects)) {
-+        if (r->type != SUBTITLE_BITMAP)
-+            continue;
-+        // Bitmap-type rects (DVD/PGS/DVB subtitles) carry neither text nor
-+        // ass -- the decoder already produced an RLE-decoded, paletted
-+        // bitmap instead (data[0]: one palette-index byte per pixel;
-+        // data[1]: nb_colors-entry palette, each entry a native 0xAARRGGBB
-+        // quint32 -- verified against FFmpeg's own dvdsubdec.c, matching
-+        // QImage::Format_ARGB32 exactly with no byte-swapping needed). Only
-+        // the first usable bitmap rect in the event is converted; combining
-+        // multiple simultaneous bitmap rects into one image isn't handled,
-+        // since these formats normally emit exactly one rect per subtitle
-+        // event.
-+        if (r->w <= 0 || r->h <= 0 || !r->data[0] || !r->data[1])
-+            continue;
-+        image = QImage(r->w, r->h, QImage::Format_ARGB32);
-+        const auto *palette = reinterpret_cast<const quint32 *>(r->data[1]);
-+        for (int y = 0; y < r->h; ++y) {
-+            auto *dst = reinterpret_cast<quint32 *>(image.scanLine(y));
-+            const uint8_t *src = r->data[0] + y * r->linesize[0];
-+            for (int x = 0; x < r->w; ++x)
-+                dst[x] = palette[src[x]];
-+        }
-+        image = vivaceSoftenBitmapSubtitle(image);
-+        imageRect = QRect(r->x, r->y, r->w, r->h);
++    if (!image.isNull()) {
++        const AVCodecContext *avctx = m_codecContext.context();
++        // libaribcaption draws its captions with anti-aliased fonts, so they
++        // need no extra edge smoothing; DVD and PGS bitmaps do.
++        if (avctx->codec_id != AV_CODEC_ID_ARIB_CAPTION)
++            image = vivaceSoftenBitmapSubtitle(image);
 +        // AVSubtitleRect x/y/w/h are in the subtitle decoder's own
 +        // coded-frame space -- normally the AVCodecContext's width/height
 +        // (set from the container/stream's declared subtitle-plane
-+        // resolution, e.g. the DVD VOB's video size for dvdsub). Fall back
-+        // to the rect's own extent (as if it filled the whole coded frame)
-+        // when the codec context has no size at all, rather than leaving it
-+        // at (0,0) and making every consumer divide by zero.
-+        const AVCodecContext *avctx = m_codecContext.context();
++        // resolution, e.g. the DVD VOB's video size for dvdsub, or the
++        // canvas_size option of libaribcaption). Fall back to the image's
++        // own extent (as if it filled the whole coded frame) when the codec
++        // context has no size at all, rather than leaving it at (0,0) and
++        // making every consumer divide by zero.
 +        imageCodedSize = (avctx->width > 0 && avctx->height > 0)
 +                ? QSize(avctx->width, avctx->height)
-+                : QSize(r->x + r->w, r->y + r->h);
-+        break;
++                : QSize(imageRect.x() + imageRect.width(), imageRect.y() + imageRect.height());
 +    }
- 
--    onFrameFound({ m_sessionCtx.offset, text, start, end - start, id() });
++
 +    onFrameFound({ m_sessionCtx.offset, text, start, end - start, id(), image, imageRect,
 +                   imageCodedSize });
 +
@@ -1548,6 +1568,61 @@ index 554b73718..ae98395d8 100644
 +        // TODO: maybe optimize
 +        onFrameFound({ m_sessionCtx.offset, QString(), end, TrackDuration(0), id() });
 +    }
++}
++
++// VIVACE FIX: converts the bitmap rects of a subtitle event (DVD, PGS, and
++// DVB subtitles, and ARIB captions in bitmap mode) into one image.
++// Bitmap-type rects carry neither text nor ass -- the decoder already
++// produced a paletted bitmap instead (data[0]: one palette-index byte per
++// pixel; data[1]: nb_colors-entry palette, each entry a native 0xAARRGGBB
++// quint32 -- verified against FFmpeg's own dvdsubdec.c and libaribcaption.c,
++// matching QImage::Format_ARGB32 exactly with no byte-swapping needed).
++// An ARIB caption gives one rect for each region (each caption line and each
++// ruby), so the image covers the union of all usable rects, and each rect is
++// copied to its own place in it. Where rects overlap, the later rect's
++// visible pixels are on top. *imageRect gets the image's place in the
++// decoder's coded-frame space. Returns a null image if the event has no
++// usable bitmap rect.
++QImage bitmapSubtitleImage(const AVSubtitle &subtitle, QRect *imageRect)
++{
++    // Larger than any real subtitle plane; guards against a broken rect
++    // making the image huge.
++    constexpr int maxExtent = 16384;
++
++    QRect bounds;
++    for (const AVSubtitleRect *r : QSpan(subtitle.rects, subtitle.num_rects)) {
++        if (r->type != SUBTITLE_BITMAP || r->w <= 0 || r->h <= 0 || !r->data[0]
++            || !r->data[1])
++            continue;
++        bounds |= QRect(r->x, r->y, r->w, r->h);
++    }
++    if (bounds.isEmpty() || bounds.width() > maxExtent || bounds.height() > maxExtent) {
++        *imageRect = QRect();
++        return {};
++    }
+ 
+-    onFrameFound({ m_sessionCtx.offset, text, start, end - start, id() });
++    QImage image(bounds.size(), QImage::Format_ARGB32);
++    image.fill(Qt::transparent);
++    for (const AVSubtitleRect *r : QSpan(subtitle.rects, subtitle.num_rects)) {
++        if (r->type != SUBTITLE_BITMAP || r->w <= 0 || r->h <= 0 || !r->data[0]
++            || !r->data[1])
++            continue;
++        const auto *palette = reinterpret_cast<const quint32 *>(r->data[1]);
++        const int left = r->x - bounds.x();
++        const int top = r->y - bounds.y();
++        for (int y = 0; y < r->h; ++y) {
++            auto *dst = reinterpret_cast<quint32 *>(image.scanLine(top + y)) + left;
++            const uint8_t *src = r->data[0] + y * r->linesize[0];
++            for (int x = 0; x < r->w; ++x) {
++                const quint32 pixel = palette[src[x]];
++                if (qAlpha(pixel) != 0)
++                    dst[x] = pixel;
++            }
++        }
++    }
++    *imageRect = bounds;
++    return image;
 +}
  
 -    // TODO: maybe optimize
@@ -1600,7 +1675,7 @@ index 554b73718..ae98395d8 100644
  }
  
  static QString extractSubtitleText(const AVSubtitleRect &r)
-@@ -251,6 +548,12 @@ static QString extractSubtitleText(const AVSubtitleRect &r)
+@@ -251,6 +582,12 @@ static QString extractSubtitleText(const AVSubtitleRect &r)
      if (r.text)
          return QString::fromUtf8(r.text);
  
@@ -1613,7 +1688,7 @@ index 554b73718..ae98395d8 100644
      const char *ass = r.ass;
      int nCommas = 0;
      while (*ass) {
-@@ -260,16 +563,25 @@ static QString extractSubtitleText(const AVSubtitleRect &r)
+@@ -260,16 +597,25 @@ static QString extractSubtitleText(const AVSubtitleRect &r)
              ++nCommas;
          ++ass;
      }
@@ -1642,14 +1717,15 @@ index 554b73718..ae98395d8 100644
          text += extractSubtitleText(*r);
      }
 diff --git a/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder_p.h b/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder_p.h
-index 678b05285..34477151a 100644
+index 678b05285..22ab5f97f 100644
 --- a/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder_p.h
 +++ b/src/plugins/multimedia/ffmpeg/playbackengine/qffmpegstreamdecoder_p.h
-@@ -88,6 +88,7 @@ private:
+@@ -88,6 +88,8 @@ private:
  };
  
  QString subtitleTextFromAVSubtitle(const AVSubtitle &subtitle);
 +QString stripAssOverrides(const QString &assText);
++QImage bitmapSubtitleImage(const AVSubtitle &subtitle, QRect *imageRect);
  
  } // namespace QFFmpeg
  
@@ -1746,10 +1822,51 @@ index e61572276..773c681f3 100644
  private:
      QPointer<QVideoSink> m_sink;
 diff --git a/tests/auto/unit/plugins/multimedia/ffmpeg/qffmpegsubtitledecoder/tst_qffmpegsubtitledecoder.cpp b/tests/auto/unit/plugins/multimedia/ffmpeg/qffmpegsubtitledecoder/tst_qffmpegsubtitledecoder.cpp
-index d5a4990b5..96be22cdc 100644
+index d5a4990b5..9d5c6e593 100644
 --- a/tests/auto/unit/plugins/multimedia/ffmpeg/qffmpegsubtitledecoder/tst_qffmpegsubtitledecoder.cpp
 +++ b/tests/auto/unit/plugins/multimedia/ffmpeg/qffmpegsubtitledecoder/tst_qffmpegsubtitledecoder.cpp
-@@ -43,6 +43,10 @@ private slots:
+@@ -7,6 +7,7 @@
+ 
+ #include <QtFFmpegMediaPluginImpl/private/qffmpegstreamdecoder_p.h>
+ 
++#include <array>
+ #include <cstring>
+ 
+ using namespace QFFmpeg;
+@@ -29,6 +30,32 @@ AVSubtitleRect makeAssRect(std::vector<char> &storage, const char *content)
+     return rect;
+ }
+ 
++// A bitmap rect filled with one palette index. The palette has two entries:
++// index 0 is transparent, index 1 is `color`.
++struct BitmapRectStorage
++{
++    std::vector<uint8_t> pixels;
++    std::array<quint32, 2> palette{};
++};
++
++AVSubtitleRect makeBitmapRect(BitmapRectStorage &storage, int x, int y, int w, int h,
++                              quint32 color, uint8_t index = 1)
++{
++    storage.pixels.assign(size_t(w) * size_t(h), index);
++    storage.palette = { 0x00000000u, color };
++    AVSubtitleRect rect{};
++    rect.type = SUBTITLE_BITMAP;
++    rect.x = x;
++    rect.y = y;
++    rect.w = w;
++    rect.h = h;
++    rect.nb_colors = 2;
++    rect.data[0] = storage.pixels.data();
++    rect.data[1] = reinterpret_cast<uint8_t *>(storage.palette.data());
++    rect.linesize[0] = w;
++    return rect;
++}
++
+ } // namespace
+ 
+ class tst_QFFmpegSubtitleDecoder : public QObject
+@@ -43,6 +70,14 @@ private slots:
      void crlf_convertedToRealNewline();
      void multipleRects_joinedWithNewline();
      void trailingNewline_isChopped();
@@ -1757,10 +1874,14 @@ index d5a4990b5..96be22cdc 100644
 +    void assField_escapesConverted();
 +    void assField_unclosedBraceKeptAsText();
 +    void assField_multipleRectsOverridesRemoved();
++    void bitmap_noBitmapRect_returnsNullImage();
++    void bitmap_singleRect_convertedWithPalette();
++    void bitmap_multipleRects_composedIntoUnion();
++    void bitmap_textRectIgnored();
  };
  
  void tst_QFFmpegSubtitleDecoder::textField_plainUtf8_returnedVerbatim()
-@@ -186,6 +190,91 @@ void tst_QFFmpegSubtitleDecoder::trailingNewline_isChopped()
+@@ -186,6 +221,186 @@ void tst_QFFmpegSubtitleDecoder::trailingNewline_isChopped()
      QCOMPARE(actual, QStringLiteral("Only line"));
  }
  
@@ -1847,6 +1968,101 @@ index d5a4990b5..96be22cdc 100644
 +
 +    // Assert
 +    QCOMPARE(actual, QStringLiteral("Line 1\nLine 2"));
++}
++
++void tst_QFFmpegSubtitleDecoder::bitmap_noBitmapRect_returnsNullImage()
++{
++    // Arrange
++    AVSubtitle subtitle;
++    memset(&subtitle, 0, sizeof(subtitle));
++    QRect imageRect(1, 2, 3, 4);
++
++    // Act
++    const QImage image = bitmapSubtitleImage(subtitle, &imageRect);
++
++    // Assert
++    QVERIFY(image.isNull());
++    QVERIFY(imageRect.isNull());
++}
++
++void tst_QFFmpegSubtitleDecoder::bitmap_singleRect_convertedWithPalette()
++{
++    // Arrange
++    BitmapRectStorage storage;
++    AVSubtitleRect rect = makeBitmapRect(storage, 10, 20, 4, 3, 0xff00ff00u);
++    storage.pixels[0] = 0; // top-left pixel transparent
++    AVSubtitleRect *rects[1] = { &rect };
++
++    AVSubtitle subtitle;
++    memset(&subtitle, 0, sizeof(subtitle));
++    subtitle.num_rects = 1;
++    subtitle.rects = rects;
++    QRect imageRect;
++
++    // Act
++    const QImage image = bitmapSubtitleImage(subtitle, &imageRect);
++
++    // Assert
++    QCOMPARE(imageRect, QRect(10, 20, 4, 3));
++    QCOMPARE(image.size(), QSize(4, 3));
++    QCOMPARE(image.format(), QImage::Format_ARGB32);
++    QCOMPARE(image.pixel(0, 0), 0x00000000u);
++    QCOMPARE(image.pixel(1, 0), 0xff00ff00u);
++    QCOMPARE(image.pixel(3, 2), 0xff00ff00u);
++}
++
++void tst_QFFmpegSubtitleDecoder::bitmap_multipleRects_composedIntoUnion()
++{
++    // Arrange
++    // Two caption lines of one ARIB event arrive as two rects, the ruby line
++    // above the main line.
++    BitmapRectStorage storage0;
++    BitmapRectStorage storage1;
++    AVSubtitleRect ruby = makeBitmapRect(storage0, 110, 100, 20, 5, 0xffffff00u);
++    AVSubtitleRect line = makeBitmapRect(storage1, 100, 110, 50, 10, 0xffffffffu);
++    AVSubtitleRect *rects[2] = { &ruby, &line };
++
++    AVSubtitle subtitle;
++    memset(&subtitle, 0, sizeof(subtitle));
++    subtitle.num_rects = 2;
++    subtitle.rects = rects;
++    QRect imageRect;
++
++    // Act
++    const QImage image = bitmapSubtitleImage(subtitle, &imageRect);
++
++    // Assert
++    QCOMPARE(imageRect, QRect(100, 100, 50, 20));
++    QCOMPARE(image.size(), QSize(50, 20));
++    QCOMPARE(image.pixel(10, 0), 0xffffff00u); // ruby, top-left
++    QCOMPARE(image.pixel(29, 4), 0xffffff00u); // ruby, bottom-right
++    QCOMPARE(image.pixel(0, 0), 0x00000000u); // gap left of the ruby
++    QCOMPARE(image.pixel(0, 10), 0xffffffffu); // line, top-left
++    QCOMPARE(image.pixel(49, 19), 0xffffffffu); // line, bottom-right
++    QCOMPARE(image.pixel(40, 7), 0x00000000u); // gap between the rects
++}
++
++void tst_QFFmpegSubtitleDecoder::bitmap_textRectIgnored()
++{
++    // Arrange
++    std::vector<char> textStorage;
++    AVSubtitleRect text = makeTextRect(textStorage, "Text");
++    BitmapRectStorage storage;
++    AVSubtitleRect bitmap = makeBitmapRect(storage, 0, 0, 2, 2, 0xff0000ffu);
++    AVSubtitleRect *rects[2] = { &text, &bitmap };
++
++    AVSubtitle subtitle;
++    memset(&subtitle, 0, sizeof(subtitle));
++    subtitle.num_rects = 2;
++    subtitle.rects = rects;
++    QRect imageRect;
++
++    // Act
++    const QImage image = bitmapSubtitleImage(subtitle, &imageRect);
++
++    // Assert
++    QCOMPARE(imageRect, QRect(0, 0, 2, 2));
++    QCOMPARE(image.pixel(1, 1), 0xff0000ffu);
 +}
 +
  QTEST_MAIN(tst_QFFmpegSubtitleDecoder)
